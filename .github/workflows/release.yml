@@ -184,7 +184,7 @@ jobs:
         run: ls -laR artifacts/
 
       - name: Create Release
-        uses: softprops/action-gh-release@v2  # 升级到 v2
+        uses: softprops/action-gh-release@v3  # 升级到 v2
         with:
           files: |
             artifacts/*.exe
