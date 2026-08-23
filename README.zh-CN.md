@@ -1,0 +1,391 @@
+# Go Studio
+
+**Go Studio** 是一个可自托管的 AI Agent 工作台，包含 Go 后端、Vue 3 / TypeScript 控制台、流式对话、工具调用、MCP、Skills、记忆、定时任务与多 Agent 协作。
+
+[![Go Version](https://img.shields.io/badge/Go-1.26%2B-00ADD8)](https://go.dev)
+[![Version](https://img.shields.io/badge/version-v0.1.0-green)](https://github.com/letmeseeseeee/go-studio/releases)
+[![License](https://img.shields.io/badge/license-MIT-blue)](LICENSE)
+
+## 简介
+
+Go Studio 将轻量 Go Agent Runtime、现代 Web Dashboard 与终端交互界面整合在一起。`gostudio` CLI 支持 22+ AI Provider，并提供文件操作、代码执行、浏览器自动化、会话检索、用量统计、消息网关和可扩展工具系统。
+
+## 工程架构
+
+| 分层 | 工程实现 |
+|------|----------|
+| 交互层 | Cobra CLI、Bubble Tea TUI 与 Vue 3 / TypeScript 管理控制台 |
+| Agent Runtime | Provider 路由、流式生成、上下文压缩、工具执行、审批控制、重试与故障恢复 |
+| 任务编排 | Goal、Sub-Agent DAG、定时任务、Kanban 调度、群聊与消息网关 |
+| 知识与记忆 | SQLite / FTS5 会话检索、Cortex 记忆、用户画像、Prompt Cache 与渐进式 Skills 加载 |
+| 扩展能力 | MCP Client / Server、插件、Webhook、浏览器自动化与多平台适配器 |
+| 工程交付 | 前端资源嵌入、单二进制构建、Docker、跨平台编译与 GitHub Actions |
+
+核心代码按职责拆分：`cmd/gostudio` 提供应用入口，`internal/agent` 实现 Agent 执行循环，`internal/provider` 统一模型 Provider 接口，`internal/tool` 管理工具注册与调用，`internal/cortex` 和 `internal/memory` 负责认知与持久化，`internal/server` 提供 HTTP、WebSocket 及内嵌控制台服务。
+
+## 功能特性
+
+### 多 Provider 支持 (22+)
+
+DeepSeek、OpenAI、Anthropic、Gemini、Ollama、vLLM、Groq、硅基流动、Kimi、智谱GLM、通义千问、文心一言、MiniMax、MiMo、腾讯混元、豆包、Moonshot、OpenRouter、Together AI、Mistral AI、Cohere、Perplexity，以及任何兼容 OpenAI 的端点。
+
+### 单 Provider 多模型
+
+每个 Provider 可配置多个模型，数组第一个模型为当前活跃模型。切换模型即时生效，无需重启（热加载）。
+
+### TUI 界面
+
+基于 [BubbleTea](https://github.com/charmbracelet/bubbletea) 构建，支持多行输入、Markdown 渲染、流式输出、斜杠命令。
+
+### Web Dashboard
+
+Vue 3 / TypeScript 前端，功能包括：
+- 实时聊天对话，支持流式响应
+- 会话管理（创建、搜索、恢复）
+- Provider 和模型配置，支持热加载
+- 技能管理
+- Cron 定时任务管理
+- 看板（Kanban）
+- Token 使用统计，支持预算告警
+- 群聊，支持多 Agent 对话
+
+### Coding 模式
+
+专为开发任务设计的模式，放宽权限、更长超时、支持 Python/Node.js 代码执行。
+
+### 工具系统
+
+15+ 内置工具，按工具集组织：
+
+| 工具集 | 工具 |
+|--------|------|
+| **Web** | web_search, web_fetch |
+| **文件** | read_file, write_file, file_edit, list_files, search_in_files |
+| **终端** | execute_command, terminal, process |
+| **浏览器** | browser_navigate, browser_snapshot, browser_click, browser_type |
+| **代码执行** | execute_code (Python, Node.js) |
+| **记忆** | memory_store, memory_recall |
+| **技能** | skill_list, skill_view, skill_manage |
+| **MCP** | mcp_* (来自已连接的 MCP 服务器) |
+
+### 技能系统
+
+自动创建、渐进式加载（L0/L1/L2）。技能从使用模式中学习，也可从 Skills Hub 安装。
+
+### Cortex（认知架构）
+
+完整的 Agent 认知系统：
+- **记忆系统**：SOUL.md（人格）、USER.md（用户画像）、快照记忆、FTS 搜索
+- **感知层**：输入分析、意图识别、复杂度评估
+- **认知层**：规划、决策、基于 LLM 的任务分解
+- **执行层**：工具调用和结果处理
+- **技能进化 (GEPA)**：从历史模式自动创建新技能
+
+### 消息网关
+
+将 Agent 接入外部平台：
+
+Telegram、Discord、Slack、WhatsApp、WeChat、WeCom、钉钉、飞书、QQ、LINE、Matrix。
+
+### MCP 协议
+
+连接外部 MCP (Model Context Protocol) 服务器，扩展 Agent 能力。
+
+### 群聊
+
+创建多人 AI Agent 对话群组，每个 Agent 可使用不同的 Provider 和模型。
+
+### 会话管理
+
+基于 SQLite 的持久化存储，支持 FTS5 全文搜索所有会话。
+
+### Token 使用统计
+
+详细追踪 API 消耗：
+- Web Dashboard 实时用量面板
+- CLI 命令：`gostudio usage`
+- 月度预算与告警阈值
+- 按模型、按会话的用量细分
+
+### 敏感信息脱敏
+
+自动对日志和输出中的 API Key、Token、密码等敏感信息进行脱敏处理。
+
+## 快速开始
+
+### 从源码构建
+
+```bash
+git clone https://github.com/letmeseeseeee/go-studio.git
+cd go-studio/web
+npm ci --legacy-peer-deps
+npm run build
+cd ..
+go build -o gostudio ./cmd/gostudio
+```
+
+### Go Install
+
+```bash
+go install github.com/letmeseeseeee/go-studio/cmd/gostudio@latest
+```
+
+`go install` 和预编译二进制将在首个版本标签发布后可用。
+
+### Docker
+
+```bash
+# 构建并运行应用及可选 Redis 服务
+docker compose up -d --build
+```
+
+### 首次运行
+
+```bash
+# 交互式设置向导
+gostudio setup
+
+# 开始聊天
+gostudio chat
+
+# 启动 Web Dashboard
+gostudio server
+```
+
+## CLI 命令
+
+| 命令 | 描述 |
+|------|------|
+| `gostudio chat` | 启动交互式 TUI 聊天 |
+| `gostudio server` | 启动 Web Dashboard 服务器 |
+| `gostudio usage [-d N]` | 显示 Token 使用统计 |
+| `gostudio stats` | 显示系统统计信息 |
+| `gostudio config` | 管理配置 |
+| `gostudio skills` | 管理技能 |
+| `gostudio cron` | 管理定时任务 |
+| `gostudio kanban` | 看板管理 |
+| `gostudio gateway` | 启动消息网关 |
+| `gostudio mcp` | 管理 MCP 服务器 |
+| `gostudio logs` | 查看日志 |
+| `gostudio doctor` | 诊断问题 |
+| `gostudio backup` | 备份数据 |
+
+## TUI 斜杠命令
+
+| 命令 | 别名 | 描述 |
+|------|------|------|
+| `/help [command]` | `/?` | 显示帮助 |
+| `/commands [category]` | `/cmds` | 列出所有命令 |
+| `/new` | `/reset` | 开始新对话 |
+| `/clear` | | 清除聊天历史 |
+| `/compress` | | 压缩上下文窗口 |
+| `/retry` | | 重试上一次响应 |
+| `/undo` | | 撤销上一次操作 |
+| `/export [format]` | `/save` | 导出对话 |
+| `/model [provider:model]` | `/m` | 切换 AI 模型 |
+| `/mode [chat coding]` | | 切换 Agent 模式 |
+| `/personality [name]` | `/persona`, `/tone` | 设置 Agent 人格 |
+| `/tools [category]` | | 列出可用工具 |
+| `/skills [name]` | `/skill` | 列出可用技能 |
+| `/status` | | 显示系统状态 |
+| `/version` | `/ver` | 显示版本 |
+| `/usage` | | 显示 Token 使用量 |
+| `/sessions [list search]` | `/session` | 列出会话 |
+| `/sethome [session_id]` | | 设置消息网关的主会话 |
+| `/context [add removel ist]` | `/ctx` | 管理上下文文件 |
+| `/stop` | `/cancel` | 停止当前操作 |
+
+## Coding 模式
+
+切换到 Coding 模式进行开发任务：
+
+```
+/mode coding
+```
+
+| 功能 | Chat 模式 | Coding 模式 |
+|------|-----------|-------------|
+| 文件写入权限 | 受限 | 放宽 |
+| 命令执行超时 | 30秒 | 300秒 |
+| 代码执行 (Python/Node) | 禁用 | 启用 |
+| Shell 访问 | 有限 | 完全 |
+| 工具自动批准 | 否 | 是 |
+
+使用 `/mode chat` 切换回来。
+
+### 全局配置默认模式
+
+在配置文件中设置默认启动模式：
+
+```json
+{
+  "chat_mode": "coding"
+}
+```
+
+可选值：`"chat"`（默认）或 `"coding"`。
+
+## Web Dashboard
+
+启动 Web 服务器：
+
+```bash
+gostudio server
+```
+
+然后在浏览器中打开 `http://localhost:8642`。
+
+功能：
+- 实时聊天对话，支持流式响应
+- 会话管理（创建、搜索、恢复）
+- Provider 和模型配置，支持热加载
+- 技能管理
+- Cron 定时任务管理
+- 看板（Kanban）
+- Token 使用统计，含预算追踪
+- 群聊，支持多 Agent 对话
+
+## Token 使用追踪
+
+追踪 API 消耗：
+
+```bash
+# 显示今日用量
+gostudio usage
+
+# 显示最近7天
+gostudio usage -d 7
+
+# 显示最近30天
+gostudio usage -d 30
+```
+
+在 Web Dashboard 中，访问 Usage 页面可查看：
+- 今日统计
+- 每日趋势图表
+- 月度明细
+- 预算进度条与告警
+- Top 模型和会话
+
+## 配置
+
+创建或编辑 `~/.gostudio/config.json`：
+
+```json
+{
+  "profile": "default",
+  "provider": "deepseek",
+  "model": "deepseek-chat",
+  "providers": {
+    "deepseek": {
+      "api_key": "your-deepseek-api-key",
+      "models": ["deepseek-chat", "deepseek-coder"]
+    },
+    "openai": {
+      "api_key": "your-openai-api-key",
+      "base_url": "https://api.openai.com/v1",
+      "models": ["gpt-4", "gpt-3.5-turbo"]
+    },
+    "anthropic": {
+      "api_key": "your-anthropic-api-key",
+      "models": ["claude-3-opus-20240229", "claude-3-sonnet-20240229"]
+    },
+    "ollama": {
+      "base_url": "http://localhost:11434",
+      "models": ["llama3", "codellama"]
+    }
+  },
+  "tools": {
+    "enabled": ["all"],
+    "disabled": []
+  },
+  "gateway": {
+    "enabled": false,
+    "platforms": {
+      "telegram": {
+        "token": "your-telegram-bot-token",
+        "enabled": false
+      },
+      "discord": {
+        "token": "your-discord-bot-token",
+        "enabled": false
+      }
+    }
+  }
+}
+```
+
+### 多模型配置
+
+每个 Provider 支持多个模型：
+
+```json
+"providers": {
+  "deepseek": {
+    "api_key": "your-api-key",
+    "models": ["deepseek-chat", "deepseek-coder", "deepseek-reasoner"]
+  }
+}
+```
+
+- 数组第一个模型为当前活跃模型
+- 从 Web Dashboard 可即时切换模型（无需重启）
+- TUI 中使用 `/model provider:model` 切换
+
+### 环境变量
+
+| 变量 | 描述 |
+|------|------|
+| `OPENAI_API_KEY` | OpenAI API 密钥 |
+| `DEEPSEEK_API_KEY` | DeepSeek API 密钥 |
+| `ANTHROPIC_API_KEY` | Anthropic API 密钥 |
+| `GOOGLE_API_KEY` | Google/Gemini API 密钥 |
+| `TELEGRAM_BOT_TOKEN` | Telegram Bot Token |
+| `DISCORD_BOT_TOKEN` | Discord Bot Token |
+| `GOSTUDIO_HOME` | 配置目录（默认：`~/.gostudio`） |
+| `GOSTUDIO_PROFILE` | Profile 名称（默认：`default`） |
+
+## 从源码构建
+
+### 要求
+
+- Go 1.26+
+- Node.js 20+（用于 Web Dashboard）
+
+### 构建当前平台
+
+```bash
+make build
+```
+
+### 跨平台构建
+
+```bash
+# 所有常见平台 (Linux, macOS, Windows)
+make build-all
+
+# 所有支持的平台
+make build-cross
+
+# 指定平台
+make build-linux
+make build-macos
+make build-windows
+```
+
+### 支持的平台
+
+| 操作系统 | 架构 |
+|---------|------|
+| Linux | amd64, arm64, 386, riscv64, ppc64le, s390x |
+| macOS | amd64, arm64 |
+| Windows | amd64, arm64, 386 |
+| BSD | freebsd, openbsd, netbsd |
+
+## 下载
+
+从 [GitHub Releases](https://github.com/letmeseeseeee/go-studio/releases) 下载最新版本。
+
+## 许可证
+
+MIT License，详见 [LICENSE](LICENSE)。

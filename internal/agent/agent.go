@@ -1,0 +1,2523 @@
+package agent
+
+import (
+	"context"
+	"encoding/json"
+	"fmt"
+	"strings"
+	"sync"
+	"time"
+
+	"github.com/letmeseeseeee/go-studio/internal/agent/hooks"
+	"github.com/letmeseeseeee/go-studio/internal/approval"
+	"github.com/letmeseeseeee/go-studio/internal/budget"
+	"github.com/letmeseeseeee/go-studio/internal/bus"
+	"github.com/letmeseeseeee/go-studio/internal/complexity"
+	"github.com/letmeseeseeee/go-studio/internal/compress"
+	"github.com/letmeseeseeee/go-studio/internal/cortex"
+	"github.com/letmeseeseeee/go-studio/internal/privacy"
+	"github.com/letmeseeseeee/go-studio/internal/provider"
+	"github.com/letmeseeseeee/go-studio/internal/redact"
+	"github.com/letmeseeseeee/go-studio/internal/retry"
+	"github.com/letmeseeseeee/go-studio/internal/tool"
+	"github.com/letmeseeseeee/go-studio/pkg/log"
+	"github.com/letmeseeseeee/go-studio/pkg/types"
+	"github.com/letmeseeseeee/go-studio/pkg/utils"
+)
+
+// Tool dependency graph - tools that must run alone (cannot parallelize with same tool or related)
+var (
+	// Tools that should not run in parallel (to avoid conflicts)
+	exclusiveTools = map[string]bool{
+		"write_file":      true,
+		"execute_command": true,
+	}
+
+	// Tools that need sequential execution
+	sequentialTools = map[string]bool{
+		"read_file":       true,
+		"write_file":      true,
+		"execute_command": true,
+	}
+)
+
+// toolGroup defines a group of tools for execution
+type toolGroup struct {
+	tools      []types.ToolCall
+	sequential bool
+}
+
+// formatDuration returns a human-readable concise duration string
+func formatDuration(d time.Duration) string {
+	if d < 0 {
+		d = 0
+	}
+	ms := d.Milliseconds()
+	if ms < 1000 {
+		return fmt.Sprintf("%dms", ms)
+	}
+	s := d.Seconds()
+	if s < 60 {
+		return fmt.Sprintf("%.1fs", s)
+	}
+	m := int(d.Minutes())
+	s = d.Seconds() - float64(m*60)
+	return fmt.Sprintf("%dm%ds", m, int(s))
+}
+
+// ToolCallResult holds the result of a tool execution
+type ToolCallResult struct {
+	ID        string
+	Name      string
+	Content   string
+	Err       error
+	Execution time.Duration
+}
+
+// Agent handles AI conversation with tool execution
+type Agent struct {
+	// Mutex for concurrent access protection
+	mu sync.RWMutex
+
+	provider    provider.Provider
+	registry    ToolRegistry
+	tools       []map[string]interface{} // tools schema for provider
+	history     []provider.Message
+	maxTurns    int
+	maxTotalLen int // max chars in message history
+	maxMsgLen   int // max chars per message
+	// Steering settings
+	maxIterations  int
+	maxTokenBudget int64
+
+	// Tool call loop detection (protected by mu)
+	toolCallHistory  []string       // 记录已调用的工具名
+	toolCallCount    map[string]int // 每个工具被调用的次数
+	sameToolLimit    int            // 同一工具最大调用次数
+	consecutiveLimit int            // 连续 tool call 最大次数
+
+	// Memory integration
+	memoryEnabled bool
+
+	// Cortex Agent six-system integration
+	cortexManager *cortex.Manager
+
+	// Sub-task delegation (auto-decompose complex tasks)
+	subTaskEnabled bool
+
+	// Hooks system
+	hooks *hooks.HookManager
+
+	// Approval hook reference (set during registerBuiltinHooks)
+	approvalHook *ApprovalHook
+
+	// Event bus for observability
+	bus *bus.EventBus
+
+	// Session tracking
+	session        string
+	iterationCount int
+
+	// Compression settings
+	compressionEnabled bool
+	compressionRatio   float64
+	maxMemoryTokens    int
+
+	// Token usage tracking
+	tokenUsage      int64
+	inputTokens     int
+	outputTokens    int
+	cacheReadTokens int
+
+	// Secret redaction (default true)
+	secretRedaction bool
+
+	// Privacy PII redaction config (nil = use default)
+	privacyCfg *privacy.Config
+
+	// Iteration budget for long-running tasks (Hermes-inspired)
+	budget *budget.Budget
+
+	// Context compressor for long conversations
+	compressor *compress.Compressor
+
+	// Error classifier for intelligent retry
+	errorClassifier *retry.Classifier
+
+	// RepeatedFailureDetector escalates when the same equivalent failure
+	// recurs N times within a window, closing the Hermes Agent Issue #22112
+	// gap where the loop retried silently until the turn cap terminated it.
+	failureDetector *retry.RepeatedFailureDetector
+
+	// Self-reflection mechanism (Hermes-inspired)
+	reflector      *Reflector
+	reflectionCfg  ReflectionConfig
+	reflectEnabled bool
+
+	// Plan-guided execution
+	planExecutor *PlanExecutor
+	planEnabled  bool
+	planCfg      PlanExecutorConfig
+	failStreak   int
+
+	// Trajectory-based learning
+	trajInjector *cortex.TrajectoryInjector
+	trajEnabled  bool
+	trajCfg      cortex.TrajectoryInjectorConfig
+	trajStore    *cortex.TrajectoryStore
+
+	// Smart error recovery for tool execution
+	smartRecovery *retry.SmartRecovery
+}
+
+// ToolRegistry interface for tool execution
+type ToolRegistry interface {
+	Execute(ctx context.Context, name string, args map[string]interface{}) (interface{}, error)
+}
+
+// AgentOption configures the agent
+type AgentOption func(*Agent)
+
+// SteeringConfig holds steering configuration
+type SteeringConfig struct {
+	MaxIterations  int
+	MaxTokenBudget int64
+}
+
+// NewAIAgent creates a new AI agent
+func NewAIAgent(prov provider.Provider, registry ToolRegistry, tools []map[string]interface{}, systemPrompt string) *Agent {
+	history := make([]provider.Message, 0)
+	if systemPrompt != "" {
+		history = append(history, provider.Message{
+			Role:    "system",
+			Content: systemPrompt,
+		})
+	}
+
+	agent := &Agent{
+		provider:         prov,
+		registry:         registry,
+		tools:            tools,
+		history:          history,
+		maxTurns:         60,
+		maxIterations:    80,
+		maxTotalLen:      200000, // 200K chars max history (~50K tokens)
+		maxMsgLen:        50000,  // 50K chars per message (~12K tokens)
+		maxTokenBudget:   0,
+		sameToolLimit:    3,
+		consecutiveLimit: 10,
+		toolCallCount:    make(map[string]int),
+		subTaskEnabled:   true,
+		hooks:            hooks.NewHookManager(),
+		bus:              bus.NewEventBus(),
+		budget:           budget.Preset("parent"),
+		compressor:       compress.NewCompressor(8000),
+		errorClassifier:  retry.NewClassifier(),
+		failureDetector:  retry.NewRepeatedFailureDetector(retry.DefaultRepeatedFailureConfig()),
+		smartRecovery:    retry.NewSmartRecovery(retry.DefaultSmartRecoveryConfig()),
+	}
+
+	agent.registerBuiltinHooks()
+
+	return agent
+}
+
+// NewEnhancedAgent creates an agent with enhanced features
+func NewEnhancedAgent(prov provider.Provider, registry ToolRegistry, tools []map[string]interface{}, systemPrompt string, opts ...AgentOption) *Agent {
+	agent := NewAIAgent(prov, registry, tools, systemPrompt)
+
+	for _, opt := range opts {
+		opt(agent)
+	}
+
+	return agent
+}
+
+// WithSteering configures steering settings
+func WithSteering(cfg SteeringConfig) AgentOption {
+	return func(a *Agent) {
+		if cfg.MaxIterations > 0 {
+			a.maxIterations = cfg.MaxIterations
+		}
+		if cfg.MaxTokenBudget > 0 {
+			a.maxTokenBudget = cfg.MaxTokenBudget
+		}
+	}
+}
+
+// WithConvertConfig sets the file conversion configuration
+func WithConvertConfig(cfg *provider.ConvertConfig) AgentOption {
+	return func(a *Agent) {
+		if a.provider != nil {
+			// Try to access BaseProvider if available
+			switch p := a.provider.(type) {
+			case *provider.OpenAICompatibleProvider:
+				p.BaseProvider.WithConvertConfig(cfg)
+			case *provider.DashScopeProvider:
+				if p.BaseProvider != nil {
+					p.BaseProvider.WithConvertConfig(cfg)
+				}
+			case *provider.DeepSeekProvider:
+				p.OpenAICompatibleProvider.BaseProvider.WithConvertConfig(cfg)
+			default:
+				// Try to access SetConvertConfig method via interface
+				if ccp, ok := a.provider.(interface{ SetConvertConfig(*provider.ConvertConfig) }); ok {
+					ccp.SetConvertConfig(cfg)
+				}
+			}
+		}
+	}
+}
+
+// WithLoopLimits configures loop detection limits
+func WithLoopLimits(sameToolLimit, consecutiveLimit int) AgentOption {
+	return func(a *Agent) {
+		if sameToolLimit > 0 {
+			a.sameToolLimit = sameToolLimit
+		}
+		if consecutiveLimit > 0 {
+			a.consecutiveLimit = consecutiveLimit
+		}
+	}
+}
+
+// WithRepeatedFailureDetector installs a custom repeated-failure detector. Pass
+// nil to disable escalation. When enabled, the agent halts with a structured
+// diagnostic once the same equivalent failure recurs Threshold times within
+// Window, instead of silently retrying until the turn cap (Hermes #22112).
+func WithRepeatedFailureDetector(d *retry.RepeatedFailureDetector) AgentOption {
+	return func(a *Agent) {
+		a.failureDetector = d
+	}
+}
+
+// WithHooks registers hooks
+func WithHooks(hookRegs ...hooks.HookRegistration) AgentOption {
+	return func(a *Agent) {
+		for _, reg := range hookRegs {
+			a.hooks.Register(reg)
+		}
+	}
+}
+
+// WithEventBus sets a custom event bus
+func WithEventBus(eventBus *bus.EventBus) AgentOption {
+	return func(a *Agent) {
+		a.bus = eventBus
+	}
+}
+
+// WithMemory enables memory integration
+func WithMemory(enabled bool) AgentOption {
+	return func(a *Agent) {
+		a.memoryEnabled = enabled
+	}
+}
+
+// WithCortex enables Cortex Agent six-system integration
+func WithCortex(mgr *cortex.Manager) AgentOption {
+	return func(a *Agent) {
+		a.cortexManager = mgr
+	}
+}
+
+// WithApprovalManager sets an external approval manager for the agent.
+func WithApprovalManager(mgr *approval.Manager) AgentOption {
+	return func(a *Agent) {
+		if mgr != nil {
+			ah := NewApprovalHookWithManager(mgr)
+			a.approvalHook = ah
+			// 先移除 registerBuiltinHooks 注册的默认 approval hook，
+			// 避免同一工具调用触发两次审批（默认 manager 与外部 manager 各一次）。
+			a.hooks.Unregister("approval")
+			// Re-register the approval hook with the new manager
+			a.hooks.Register(hooks.HookRegistration{
+				Name:   "approval",
+				Source: hooks.HookSourceBuiltIn,
+				Hook:   ah,
+			})
+		}
+	}
+}
+
+// WithSubTask enables or disables automatic sub-task delegation
+func WithSubTask(enabled bool) AgentOption {
+	return func(a *Agent) {
+		a.subTaskEnabled = enabled
+	}
+}
+
+// WithSecretRedaction enables or disables secret redaction (API keys, tokens, etc.)
+func WithSecretRedaction(enabled bool) AgentOption {
+	return func(a *Agent) {
+		a.secretRedaction = enabled
+	}
+}
+
+// WithPrivacy sets the PII redaction config for the privacy hook.
+// 若 cfg 为 nil 则使用默认配置。注意：此 Option 会重新注册 privacy hook（覆盖默认）。
+// 设置 cfg.Enabled=false 可整体关闭 PII 脱敏。
+func WithPrivacy(cfg *privacy.Config) AgentOption {
+	return func(a *Agent) {
+		a.privacyCfg = cfg
+		// 重新注册 privacy hook，覆盖 registerBuiltinHooks 中的默认注册
+		a.hooks.Unregister("privacy")
+		_ = a.hooks.Register(hooks.HookRegistration{
+			Name:   "privacy",
+			Source: hooks.HookSourceBuiltIn,
+			Hook:   hooks.NewPrivacyHook(cfg),
+		})
+	}
+}
+
+// WithReflection configures the self-reflection mechanism
+func WithReflection(cfg ReflectionConfig) AgentOption {
+	return func(a *Agent) {
+		a.reflectionCfg = cfg
+		a.reflectEnabled = cfg.Enabled
+	}
+}
+
+// initReflector initializes the reflector with the current goal
+func (a *Agent) initReflector(goal string) {
+	if a.reflectEnabled && a.reflector == nil {
+		a.reflector = NewReflector(a.reflectionCfg, a.provider, goal)
+	}
+}
+
+// performReflection runs a self-reflection cycle and injects insights
+func (a *Agent) performReflection(ctx context.Context, turn int) error {
+	if !a.reflectEnabled || a.reflector == nil {
+		return nil
+	}
+	if !a.reflector.ShouldReflect(turn) {
+		return nil
+	}
+
+	result, err := a.reflector.Reflect(ctx, a.history, turn)
+	if err != nil {
+		return err
+	}
+
+	// Emit reflection event
+	a.Emit(bus.EventKindReflection, map[string]interface{}{
+		"turn":     turn,
+		"status":   result.Status,
+		"progress": result.Progress,
+	})
+
+	// Inject reflection insights into history as a user message
+	reflectionPrompt := a.reflector.InjectReflectionPrompt(result)
+	if reflectionPrompt != "" {
+		a.history = append(a.history, provider.Message{
+			Role:    "user",
+			Content: reflectionPrompt,
+		})
+	}
+
+	// If stuck or off track, trigger replan by injecting guidance
+	if result.Status == ProgressStuck || result.Status == ProgressOffTrack {
+		a.history = append(a.history, provider.Message{
+			Role:    "user",
+			Content: "\n\n⚠ IMPORTANT: You appear to be stuck or off-track. Re-evaluate your approach. Consider:\n1. What is the core goal?\n2. What have you tried that didn't work?\n3. What's a completely different approach you could try?\n4. What information are you missing?\n\nProvide a revised plan and try again with a fresh perspective.",
+		})
+	}
+
+	return nil
+}
+
+// WithPlanExecution enables plan-guided agent execution
+func WithPlanExecution(cfg PlanExecutorConfig) AgentOption {
+	return func(a *Agent) {
+		a.planCfg = cfg
+		a.planEnabled = true
+	}
+}
+
+// initPlanExecutor initializes the plan executor
+func (a *Agent) initPlanExecutor(ctx context.Context, goal string) error {
+	if !a.planEnabled || a.planExecutor != nil {
+		return nil
+	}
+
+	a.planExecutor = NewPlanExecutor(a.provider, a.planCfg)
+	plan, err := a.planExecutor.CreatePlan(ctx, goal)
+	if err != nil {
+		return err
+	}
+
+	// Emit plan event
+	a.Emit(bus.EventKindPlanUpdate, map[string]interface{}{
+		"action": "created",
+		"steps":  len(plan.Steps),
+	})
+
+	// Inject plan into conversation history
+	planPrompt := a.planExecutor.GetPlanPrompt()
+	if planPrompt != "" {
+		a.history = append(a.history, provider.Message{
+			Role:    "user",
+			Content: planPrompt,
+		})
+	}
+
+	return nil
+}
+
+// updatePlanProgress checks for step completion and updates the plan
+func (a *Agent) updatePlanProgress(ctx context.Context) {
+	if a.planExecutor == nil {
+		return
+	}
+
+	currentStep := a.planExecutor.GetCurrentStep()
+	if currentStep == nil {
+		return
+	}
+
+	// Detect if current step is complete
+	if a.planExecutor.DetectStepCompletion(a.history, nil) {
+		summary := a.planExecutor.GenerateStepSummary(ctx, currentStep.ID, a.history)
+		a.planExecutor.MarkStepComplete(currentStep.ID)
+
+		// Record achievement for reflection
+		if a.reflector != nil {
+			a.reflector.RecordAchievement(summary)
+		}
+
+		a.Emit(bus.EventKindPlanUpdate, map[string]interface{}{
+			"action":    "step_complete",
+			"step_id":   currentStep.ID,
+			"step_desc": currentStep.Description,
+			"progress":  a.planExecutor.GetProgress(),
+			"summary":   summary,
+		})
+
+		// If plan is complete, inject completion message
+		if a.planExecutor.IsPlanComplete() {
+			a.history = append(a.history, provider.Message{
+				Role:    "user",
+				Content: "\n\n📋 All plan steps have been completed. Please provide a comprehensive final summary of everything that was accomplished.",
+			})
+		}
+	}
+}
+
+// handlePlanFailure handles a tool execution failure in plan context
+func (a *Agent) handlePlanFailure(ctx context.Context, errMsg string) {
+	if a.planExecutor == nil {
+		return
+	}
+
+	a.failStreak++
+
+	currentStep := a.planExecutor.GetCurrentStep()
+	if currentStep != nil {
+		a.planExecutor.MarkStepFailed(currentStep.ID, errMsg)
+
+		if a.reflector != nil {
+			a.reflector.RecordBlocker(errMsg)
+		}
+	}
+
+	// Check if we need to replan
+	if a.planExecutor.ShouldReplan(a.failStreak) {
+		adjustment, err := a.planExecutor.Replan(ctx, errMsg)
+		if err == nil && adjustment != nil {
+			a.failStreak = 0
+			a.Emit(bus.EventKindPlanUpdate, map[string]interface{}{
+				"action":     "replan",
+				"adjustment": adjustment,
+			})
+
+			// Inject replan notification
+			a.history = append(a.history, provider.Message{
+				Role: "user",
+				Content: fmt.Sprintf("\n\n🔄 Plan has been adjusted: %s\nNew plan steps:\n%s",
+					adjustment.Reason, a.planExecutor.GetPlanPrompt()),
+			})
+		}
+	}
+}
+
+// WithTrajectoryLearning enables trajectory-based learning from past executions
+func WithTrajectoryLearning(store *cortex.TrajectoryStore, cfg cortex.TrajectoryInjectorConfig) AgentOption {
+	return func(a *Agent) {
+		a.trajStore = store
+		a.trajCfg = cfg
+		a.trajEnabled = cfg.Enabled
+	}
+}
+
+// initTrajectoryInjector initializes the trajectory injector
+// 统一数据源：优先复用 cortex.Manager 的 TrajectoryStore，
+// 避免与 cortexManager.TrajectoryStore 形成双实例
+func (a *Agent) initTrajectoryInjector() {
+	if !a.trajEnabled || a.trajInjector != nil {
+		return
+	}
+	store := a.trajStore
+	// 若 cortexManager 已有 TrajectoryStore 则优先使用之，统一为单一数据源
+	if a.cortexManager != nil && a.cortexManager.GetTrajectoryStore() != nil {
+		store = a.cortexManager.GetTrajectoryStore()
+	}
+	if store == nil {
+		return
+	}
+	// 保持 a.trajStore 与实际使用的存储一致
+	a.trajStore = store
+	a.trajInjector = cortex.NewTrajectoryInjector(store, a.provider, a.trajCfg)
+}
+
+// injectTrajectoryInsights injects trajectory-based learning into the conversation
+func (a *Agent) injectTrajectoryInsights(goal string) {
+	if a.trajInjector == nil {
+		return
+	}
+
+	// Inject few-shot examples
+	fewShot := a.trajInjector.BuildFewShotPrompt(goal)
+	if fewShot != "" {
+		a.history = append(a.history, provider.Message{
+			Role:    "user",
+			Content: fewShot,
+		})
+	}
+
+	// Inject failure avoidance
+	pitfalls := a.trajInjector.BuildFailureAvoidancePrompt(goal)
+	if pitfalls != "" {
+		a.history = append(a.history, provider.Message{
+			Role:    "user",
+			Content: pitfalls,
+		})
+	}
+
+	a.Emit(bus.EventKindTrajectory, map[string]interface{}{
+		"action": "injected",
+		"goal":   goal,
+	})
+}
+
+func (a *Agent) registerBuiltinHooks() {
+	// Privacy hook（使用 a.privacyCfg；nil 时 NewPrivacyHook 内部回退到 DefaultConfig）
+	a.hooks.Register(hooks.HookRegistration{
+		Name:   "privacy",
+		Source: hooks.HookSourceBuiltIn,
+		Hook:   hooks.NewPrivacyHook(a.privacyCfg),
+	})
+	// Smart approval hook
+	ah := NewApprovalHook()
+	a.approvalHook = ah
+	a.hooks.Register(hooks.HookRegistration{
+		Name:   "approval",
+		Source: hooks.HookSourceBuiltIn,
+		Hook:   ah,
+	})
+}
+
+// SetSession sets the session ID for event tracking
+func (a *Agent) SetSession(session string) {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	a.session = session
+}
+
+// Emit emits an event to the event bus
+func (a *Agent) Emit(kind bus.EventKind, data interface{}) {
+	a.mu.RLock()
+	turn := a.iterationCount
+	session := a.session
+	a.mu.RUnlock()
+
+	a.bus.Emit(bus.Event{
+		Kind:      kind,
+		Turn:      turn,
+		SessionID: session,
+		Data:      data,
+	})
+}
+
+// addToHistory safely adds a message to history with lock protection
+func (a *Agent) addToHistory(msg provider.Message) {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	a.history = append(a.history, msg)
+}
+
+// addToHistoryMultiple safely adds multiple messages to history
+func (a *Agent) addToHistoryMultiple(msgs []provider.Message) {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	a.history = append(a.history, msgs...)
+}
+
+// getHistory safely returns a copy of history
+func (a *Agent) getHistory() []provider.Message {
+	a.mu.RLock()
+	defer a.mu.RUnlock()
+	result := make([]provider.Message, len(a.history))
+	copy(result, a.history)
+	return result
+}
+
+// recordToolCall safely records a tool call for loop detection
+func (a *Agent) recordToolCall(name string) {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	a.toolCallHistory = append(a.toolCallHistory, name)
+	a.toolCallCount[name]++
+}
+
+// getToolCallCount safely returns the count for a specific tool
+func (a *Agent) getToolCallCount(name string) int {
+	a.mu.RLock()
+	defer a.mu.RUnlock()
+	return a.toolCallCount[name]
+}
+
+// getToolCallHistoryLength safely returns the length of tool call history
+func (a *Agent) getToolCallHistoryLength() int {
+	a.mu.RLock()
+	defer a.mu.RUnlock()
+	return len(a.toolCallHistory)
+}
+
+// incrementIteration safely increments the iteration count
+func (a *Agent) incrementIteration() {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	a.iterationCount++
+}
+
+// getIteration safely returns the current iteration count
+func (a *Agent) getIteration() int {
+	a.mu.RLock()
+	defer a.mu.RUnlock()
+	return a.iterationCount
+}
+
+// AddSkillsContext adds skills context to system prompt
+func (a *Agent) AddSkillsContext(skillsCtx string) {
+	if skillsCtx == "" {
+		return
+	}
+
+	a.mu.Lock()
+	defer a.mu.Unlock()
+
+	for i, msg := range a.history {
+		if msg.Role == "system" {
+			a.history[i].Content += "\n\n" + skillsCtx
+			return
+		}
+	}
+
+	a.history = append([]provider.Message{{
+		Role:    "system",
+		Content: skillsCtx,
+	}}, a.history...)
+}
+
+// trySubTaskDelegation checks if the task is complex and delegates to sub-task executor.
+// Returns true if delegated and handled, false if should proceed normally.
+func (a *Agent) trySubTaskDelegation(ctx context.Context, input string) (bool, string, error) {
+	if !a.subTaskEnabled {
+		return false, "", nil
+	}
+
+	analyzer := complexity.NewAnalyzer()
+	if !analyzer.ShouldDecompose(input) {
+		return false, "", nil
+	}
+
+	// Task is complex - delegate to sub-task executor
+	result, err := a.ExecuteComplexTask(ctx, input)
+	if err != nil {
+		// If delegation fails, fall through to normal conversation
+		return false, "", nil
+	}
+
+	if result == "" {
+		return false, "", nil
+	}
+
+	// Add the sub-task results to conversation history
+	a.history = append(a.history,
+		provider.Message{Role: "user", Content: input},
+		provider.Message{Role: "assistant", Content: result + "\n\nBased on the sub-task results above, here is my complete response:"},
+	)
+
+	return true, result, nil
+}
+
+// RunConversationWithMedia runs a conversation with multimodal input support.
+// If contentParts is provided, it takes priority over plain text input.
+func (a *Agent) RunConversationWithMedia(ctx context.Context, input string, contentParts []types.ContentPart) (string, error) {
+	// If cortex is enabled, use the full cortex integration path
+	if a.cortexManager != nil {
+		return a.RunWithCortex(ctx, input)
+	}
+
+	// Emit agent start event
+	a.Emit(bus.EventKindAgentStart, nil)
+
+	// Skip sub-task delegation when contentParts are present (e.g., multimodal input with images)
+	// This prevents losing the media content when delegating to sub-task executor
+	if len(contentParts) == 0 {
+		// Auto sub-task delegation for complex tasks
+		if delegated, result, err := a.trySubTaskDelegation(ctx, input); delegated {
+			if err != nil {
+				return "", err
+			}
+			// Synthesis prompt to summarize sub-task results
+			return a.RunConversation(ctx,
+				fmt.Sprintf(`I have completed the sub-tasks for the task. The sub-tasks execution results are:
+
+%s
+
+Please provide a comprehensive, well-structured final response based on these sub-task results.`, result))
+		}
+	}
+
+	// Build user message - use content parts if available, otherwise fall back to plain text
+	userMsg := provider.Message{
+		Role: "user",
+	}
+	if len(contentParts) > 0 {
+		userMsg.ContentParts = contentParts
+	} else {
+		userMsg.Content = utils.TruncateDetailed(input, a.maxMsgLen)
+	}
+	a.history = append(a.history, userMsg)
+
+	// Truncate history to prevent overflow
+	a.truncateHistory()
+
+	var lastErr error
+	for a.iterationCount = 0; a.iterationCount < a.maxTurns; a.iterationCount++ {
+		// Check if context was cancelled (user pressed /stop)
+		select {
+		case <-ctx.Done():
+			return "", ctx.Err()
+		default:
+		}
+
+		// Cortex: OnTurnStart - freezes memory snapshot for prefix cache
+		if a.cortexManager != nil {
+			a.cortexManager.OnTurnStart()
+		}
+
+		// Check steering limits
+		if a.iterationCount >= a.maxIterations {
+			return "", fmt.Errorf("exceeded maximum iterations (%d)", a.maxIterations)
+		}
+		if a.maxTokenBudget > 0 && a.tokenUsage >= a.maxTokenBudget {
+			return "", fmt.Errorf("exceeded token budget (%d)", a.maxTokenBudget)
+		}
+
+		// Emit turn start event
+		a.Emit(bus.EventKindTurnStart, map[string]interface{}{
+			"turn": a.iterationCount,
+		})
+
+		// Build LLM request
+		req := &hooks.LLMHookRequest{
+			Provider: a.provider.Name(),
+			Model:    "",
+			Messages: a.history,
+			Tools:    a.tools,
+		}
+
+		// Call BeforeLLM hooks
+		req, decision, err := a.hooks.BeforeLLM(ctx, req)
+		if err != nil {
+			return "", fmt.Errorf("hook error: %w", err)
+		}
+		if decision.Action == hooks.HookActionStop {
+			return "", fmt.Errorf("hook stopped: %s", decision.Reason)
+		}
+		if decision.Action == hooks.HookActionReject {
+			return "", fmt.Errorf("hook rejected: %s", decision.Reason)
+		}
+
+		// Defensive: enforce message alternation before sending to the
+		// provider. Providers reject malformed histories (two assistants in a
+		// row, a tool message without a preceding assistant tool_call) with
+		// opaque 400 errors. Sanitizing here turns those into a clean,
+		// best-effort repair so the loop self-corrects instead of burning a
+		// retry (Hermes-style pre-provider validation).
+		if violations := ValidateMessageAlternation(req.Messages); len(violations) > 0 {
+			log.Warnf("[Agent] sanitizing %d message-alternation violation(s) before LLM call", len(violations))
+			req.Messages = SanitizeMessageHistory(req.Messages)
+		}
+
+		// Use ChatWithTools for OpenAI provider if tools are available
+		var resp *provider.ChatResponse
+		type openAIlike interface {
+			ChatWithTools(ctx context.Context, messages []provider.Message, tools []map[string]interface{}) (*provider.ChatResponse, error)
+		}
+		if oa, ok := a.provider.(openAIlike); ok && len(a.tools) > 0 {
+			resp, err = oa.ChatWithTools(ctx, req.Messages, req.Tools)
+		} else {
+			resp, err = a.provider.Chat(ctx, req.Messages)
+		}
+
+		if err != nil {
+			lastErr = err
+			a.Emit(bus.EventKindError, err.Error())
+			continue
+		}
+
+		// Track token usage from the response
+		if resp.Usage != nil {
+			a.inputTokens += resp.Usage.PromptTokens
+			a.outputTokens += resp.Usage.CompletionTokens
+		}
+
+		// Call AfterLLM hooks
+		llmResp := &hooks.LLMHookResponse{
+			Content:   resp.Content,
+			ToolCalls: resp.ToolCalls,
+		}
+		llmResp, decision, err = a.hooks.AfterLLM(ctx, llmResp)
+		if err != nil {
+			return "", fmt.Errorf("hook error: %w", err)
+		}
+		// Emit LLM response event
+		a.Emit(bus.EventKindLLMResponse, map[string]interface{}{
+			"content": llmResp.Content,
+		})
+
+		// No tool calls - return the response
+		if len(resp.ToolCalls) == 0 {
+			content := utils.TruncateDetailed(llmResp.Content, a.maxMsgLen)
+			a.history = append(a.history, provider.Message{
+				Role:    "assistant",
+				Content: content,
+			})
+			a.Emit(bus.EventKindTurnEnd, nil)
+			a.Emit(bus.EventKindAgentEnd, nil)
+
+			return content, nil
+		}
+
+		// Has tool calls - execute them
+		toolResults, err := a.executeToolsWithHooks(ctx, resp.ToolCalls)
+		if err != nil {
+			lastErr = err
+			continue
+		}
+
+		// Add assistant message and tool results to history
+		a.history = append(a.history, provider.Message{
+			Role:      "assistant",
+			Content:   llmResp.Content,
+			ToolCalls: resp.ToolCalls,
+		})
+
+		for _, result := range toolResults {
+			var resultContent string
+			if result.Err != nil {
+				resultContent = fmt.Sprintf("Error: %v", result.Err)
+			} else {
+				resultContent = utils.TruncateDetailed(result.Content, a.maxMsgLen)
+			}
+			a.history = append(a.history, provider.Message{
+				Role:       "tool",
+				Content:    resultContent,
+				ToolCallID: result.ID,
+			})
+		}
+
+		// Check for tool call loops
+		if len(a.toolCallHistory) > 0 && a.toolCallHistory[len(a.toolCallHistory)-1] == "unknown" {
+			// Replace last if unknown
+			a.toolCallHistory = a.toolCallHistory[:len(a.toolCallHistory)-1]
+		}
+		for _, tc := range resp.ToolCalls {
+			name := tc.GetToolName()
+			a.toolCallHistory = append(a.toolCallHistory, name)
+		}
+
+		// Detect loops
+		loopDetected := false
+		loopReason := ""
+		toolCounts := make(map[string]int)
+		for _, name := range a.toolCallHistory {
+			toolCounts[name]++
+			if toolCounts[name] > a.sameToolLimit {
+				loopDetected = true
+				loopReason = fmt.Sprintf("tool %s called %d times", name, toolCounts[name])
+				break
+			}
+		}
+
+		// Check consecutive tool calls limit
+		if len(a.toolCallHistory) >= a.consecutiveLimit {
+			loopDetected = true
+			if loopReason == "" {
+				loopReason = fmt.Sprintf("%d consecutive tool calls", len(a.toolCallHistory))
+			}
+		}
+
+		if loopDetected {
+			a.history = append(a.history, provider.Message{
+				Role:    "assistant",
+				Content: utils.TruncateDetailed(resp.Content, a.maxMsgLen),
+			})
+			a.history = append(a.history, provider.Message{
+				Role:    "user",
+				Content: "Please provide a final summary of what has been accomplished so far. Do not call any more tools.",
+			})
+			finalResp, finalErr := a.provider.Chat(ctx, a.history)
+			if finalErr != nil {
+				return "", fmt.Errorf("exceeded maximum iterations (%d): tool call loop detected", a.maxIterations)
+			}
+			a.history = append(a.history, provider.Message{
+				Role:    "assistant",
+				Content: utils.TruncateDetailed(finalResp.Content, a.maxMsgLen),
+			})
+			a.Emit(bus.EventKindTurnEnd, nil)
+			a.Emit(bus.EventKindAgentEnd, nil)
+			if a.cortexManager != nil {
+				a.cortexManager.OnSessionEnd()
+			}
+			return redact.RedactIfEnabled(finalResp.Content, a.secretRedaction), nil
+		}
+	}
+
+	// Try to get a summary from the LLM before giving up
+	a.history = append(a.history, provider.Message{
+		Role:    "user",
+		Content: "You have reached the maximum number of turns. Please provide a brief summary of what you accomplished and what remains incomplete. Do NOT call any more tools.",
+	})
+	if finalResp, finalErr := a.provider.Chat(ctx, a.history); finalErr == nil && finalResp.Content != "" {
+		a.history = append(a.history, provider.Message{
+			Role:    "assistant",
+			Content: utils.TruncateDetailed(finalResp.Content, a.maxMsgLen),
+		})
+		return redact.RedactIfEnabled(finalResp.Content, a.secretRedaction), nil
+	}
+	if lastErr != nil {
+		return "", lastErr
+	}
+	recentTools := []string{}
+	if len(a.toolCallHistory) > 0 {
+		recentCount := len(a.toolCallHistory)
+		start := 0
+		if recentCount > 5 {
+			start = recentCount - 5
+		}
+		recentTools = a.toolCallHistory[start:]
+	}
+	return "", fmt.Errorf("exceeded maximum turns (%d). Completed %d turns with %d tool calls. Recent tools: %v",
+		a.maxTurns, a.iterationCount, len(a.toolCallHistory), recentTools)
+}
+
+// RunConversation runs a conversation with automatic tool execution
+func (a *Agent) RunConversation(ctx context.Context, input string) (string, error) {
+	// If cortex is enabled, use the full cortex integration path
+	if a.cortexManager != nil {
+		return a.RunWithCortex(ctx, input)
+	}
+
+	// Emit agent start event
+	a.Emit(bus.EventKindAgentStart, nil)
+
+	// Auto sub-task delegation for complex tasks
+	if delegated, result, err := a.trySubTaskDelegation(ctx, input); delegated {
+		if err != nil {
+			return "", err
+		}
+		// Synthesis prompt to summarize sub-task results
+		return a.RunConversation(ctx,
+			fmt.Sprintf(`I have completed the sub-tasks for the task. The sub-tasks execution results are:
+
+%s
+
+Please provide a comprehensive, well-structured final response based on these sub-task results.`, result))
+	}
+
+	// Truncate input
+	a.history = append(a.history, provider.Message{
+		Role:    "user",
+		Content: utils.TruncateDetailed(input, a.maxMsgLen),
+	})
+
+	// Initialize self-reflection with the goal
+	if a.reflectEnabled {
+		a.initReflector(input)
+	}
+
+	// Initialize plan executor
+	if a.planEnabled {
+		if err := a.initPlanExecutor(ctx, input); err != nil {
+			log.Warnf("[Agent] Plan executor init failed: %v", err)
+		}
+	}
+
+	// Initialize and inject trajectory-based learning
+	// 同时考虑 cortexManager 的 TrajectoryStore（统一数据源，避免双实例）
+	if a.trajEnabled && (a.trajStore != nil || (a.cortexManager != nil && a.cortexManager.GetTrajectoryStore() != nil)) {
+		a.initTrajectoryInjector()
+		a.injectTrajectoryInsights(input)
+	}
+
+	// Truncate history to prevent overflow
+	a.truncateHistory()
+
+	var lastErr error
+	for a.iterationCount = 0; a.iterationCount < a.maxTurns; a.iterationCount++ {
+		// Consume budget for this iteration
+		if a.budget != nil && !a.budget.Consume() {
+			return "", fmt.Errorf("exceeded iteration budget (%d/%d used)", a.budget.Used(), a.budget.MaxTotal())
+		}
+
+		// Cortex: OnTurnStart - freezes memory snapshot for prefix cache
+		if a.cortexManager != nil {
+			a.cortexManager.OnTurnStart()
+		}
+
+		// Check steering limits
+		if a.iterationCount >= a.maxIterations {
+			return "", fmt.Errorf("exceeded maximum iterations (%d)", a.maxIterations)
+		}
+		if a.maxTokenBudget > 0 && a.tokenUsage >= a.maxTokenBudget {
+			return "", fmt.Errorf("exceeded token budget (%d)", a.maxTokenBudget)
+		}
+
+		// Emit turn start event with progress
+		a.Emit(bus.EventKindTurnStart, map[string]interface{}{
+			"turn":        a.iterationCount,
+			"maxTurns":    a.maxTurns,
+			"budgetUsed":  a.budget.Used(),
+			"budgetTotal": a.budget.MaxTotal(),
+		})
+
+		// Self-reflection check (every N turns)
+		if a.reflector != nil {
+			if err := a.performReflection(ctx, a.iterationCount); err != nil {
+				log.Warnf("[Agent] Reflection failed: %v", err)
+			}
+		}
+
+		// Check if context compression is needed
+		if a.compressor != nil {
+			totalChars := 0
+			for _, msg := range a.history {
+				totalChars += len(msg.Content)
+			}
+			if a.compressor.ShouldCompress(totalChars / 4) { // rough token estimate
+				a.Emit(bus.EventKindTurnStart, map[string]interface{}{
+					"type":   "progress",
+					"phase":  "compressing",
+					"detail": "Context window full, compressing history...",
+				})
+				msgs := make([]compress.Message, 0, len(a.history))
+				for _, msg := range a.history {
+					if msg.Role != "system" {
+						msgs = append(msgs, compress.Message{
+							Role:    msg.Role,
+							Content: msg.Content,
+						})
+					}
+				}
+				result, err := a.compressor.Compress(msgs, "")
+				if err == nil && result != nil {
+					// Replace history with compressed version
+					newHistory := make([]provider.Message, 0)
+					for _, msg := range a.history {
+						if msg.Role == "system" {
+							newHistory = append(newHistory, msg)
+						}
+					}
+					for _, msg := range result.Messages {
+						newHistory = append(newHistory, provider.Message{
+							Role:    msg.Role,
+							Content: msg.Content,
+						})
+					}
+					a.history = newHistory
+				}
+			}
+		}
+
+		// Build LLM request
+		req := &hooks.LLMHookRequest{
+			Provider: a.provider.Name(),
+			Model:    "",
+			Messages: a.history,
+			Tools:    a.tools,
+		}
+
+		// Call BeforeLLM hooks
+		req, decision, err := a.hooks.BeforeLLM(ctx, req)
+		if err != nil {
+			return "", fmt.Errorf("hook error: %w", err)
+		}
+		if decision.Action == hooks.HookActionStop {
+			return "", fmt.Errorf("hook stopped: %s", decision.Reason)
+		}
+		if decision.Action == hooks.HookActionReject {
+			return "", fmt.Errorf("hook rejected: %s", decision.Reason)
+		}
+
+		// Defensive: enforce message alternation before sending to the
+		// provider. Providers reject malformed histories (two assistants in a
+		// row, a tool message without a preceding assistant tool_call) with
+		// opaque 400 errors. Sanitizing here turns those into a clean,
+		// best-effort repair so the loop self-corrects instead of burning a
+		// retry (Hermes-style pre-provider validation).
+		if violations := ValidateMessageAlternation(req.Messages); len(violations) > 0 {
+			log.Warnf("[Agent] sanitizing %d message-alternation violation(s) before LLM call", len(violations))
+			req.Messages = SanitizeMessageHistory(req.Messages)
+		}
+
+		// Use ChatWithTools for OpenAI provider if tools are available
+		var resp *provider.ChatResponse
+		type openAIlike interface {
+			ChatWithTools(ctx context.Context, messages []provider.Message, tools []map[string]interface{}) (*provider.ChatResponse, error)
+		}
+		if oa, ok := a.provider.(openAIlike); ok && len(a.tools) > 0 {
+			log.Infof("[Agent:RunConversationWithMedia] Calling ChatWithTools: provider=%s, messages=%d, tools=%d",
+				a.provider.Name(), len(req.Messages), len(a.tools))
+			resp, err = oa.ChatWithTools(ctx, req.Messages, req.Tools)
+		} else {
+			log.Warnf("[Agent:RunConversationWithMedia] Falling back to Chat (no tools): provider=%s, hasToolIface=%v, toolsCount=%d",
+				a.provider.Name(), ok, len(a.tools))
+			resp, err = a.provider.Chat(ctx, req.Messages)
+		}
+
+		if err != nil {
+			lastErr = err
+			// Use error classifier for intelligent retry
+			var classified *retry.ClassifiedError
+			if a.errorClassifier != nil {
+				classified = a.errorClassifier.Classify(err, 0, a.provider.Name(), "")
+				strategy := retry.GetRecoveryStrategy(classified, 1)
+				if strategy.Abort {
+					return "", fmt.Errorf("non-retryable error: %w", err)
+				}
+				if strategy.Delay > 0 {
+					time.Sleep(strategy.Delay)
+				}
+			}
+			// Repeated-failure escalation: halt with a structured diagnostic
+			// instead of silently retrying until the turn cap (Hermes #22112).
+			if a.failureDetector != nil {
+				if esc := a.failureDetector.Record(classified, "", err.Error()); esc != nil {
+					a.Emit(bus.EventKindError, esc.Error())
+					return "", esc
+				}
+			}
+			a.Emit(bus.EventKindError, err.Error())
+			continue
+		}
+
+		// Track token usage from the response
+		a.trackUsage(resp)
+
+		// Call AfterLLM hooks
+		llmResp := &hooks.LLMHookResponse{
+			Content:   resp.Content,
+			ToolCalls: resp.ToolCalls,
+		}
+		llmResp, decision, err = a.hooks.AfterLLM(ctx, llmResp)
+		if err != nil {
+			return "", fmt.Errorf("hook error: %w", err)
+		}
+		// Emit LLM response event
+		a.Emit(bus.EventKindLLMResponse, map[string]interface{}{
+			"content": llmResp.Content,
+		})
+
+		// No tool calls - return the response
+		if len(resp.ToolCalls) == 0 {
+			content := utils.TruncateDetailed(llmResp.Content, a.maxMsgLen)
+			a.history = append(a.history, provider.Message{
+				Role:    "assistant",
+				Content: content,
+			})
+			a.Emit(bus.EventKindTurnEnd, nil)
+			a.Emit(bus.EventKindAgentEnd, nil)
+
+			if a.cortexManager != nil {
+				a.cortexManager.OnSessionEnd()
+			}
+
+			return redact.RedactIfEnabled(resp.Content, a.secretRedaction), nil
+		}
+
+		// Tool call loop detection - track tool calls more precisely
+		// First, filter out empty tool calls and ensure all have IDs
+		validToolCalls := make([]types.ToolCall, 0, len(resp.ToolCalls))
+		for _, tc := range resp.ToolCalls {
+			name := tc.GetToolName()
+			if name != "" {
+				// Generate ID if empty
+				if tc.ID == "" {
+					tc.ID = fmt.Sprintf("call_%d", time.Now().UnixNano()%100000000)
+				}
+				validToolCalls = append(validToolCalls, tc)
+				a.toolCallCount[name]++
+				a.toolCallHistory = append(a.toolCallHistory, name)
+			} else {
+				log.Debugf("[TOOL] skipping empty tool call in response (ID: %s)", tc.ID)
+			}
+		}
+
+		// If no valid tool calls, return the response directly
+		if len(validToolCalls) == 0 {
+			a.history = append(a.history, provider.Message{
+				Role:    "assistant",
+				Content: utils.TruncateDetailed(resp.Content, a.maxMsgLen),
+			})
+			a.Emit(bus.EventKindTurnEnd, nil)
+			a.Emit(bus.EventKindAgentEnd, nil)
+
+			if a.cortexManager != nil {
+				a.cortexManager.OnSessionEnd()
+			}
+
+			return redact.RedactIfEnabled(resp.Content, a.secretRedaction), nil
+		}
+
+		// Replace resp.ToolCalls with valid ones for further processing
+		resp.ToolCalls = validToolCalls
+
+		// Check if same tool called too many times (with more context)
+		loopDetected := false
+		loopReason := ""
+		for name, count := range a.toolCallCount {
+			if count >= a.sameToolLimit {
+				loopDetected = true
+				loopReason = fmt.Sprintf("tool %s called %d times", name, count)
+				break
+			}
+		}
+
+		// Check consecutive tool calls limit
+		if len(a.toolCallHistory) >= a.consecutiveLimit {
+			loopDetected = true
+			if loopReason == "" {
+				loopReason = fmt.Sprintf("%d consecutive tool calls", len(a.toolCallHistory))
+			}
+		}
+
+		if loopDetected {
+			a.history = append(a.history, provider.Message{
+				Role:    "assistant",
+				Content: utils.TruncateDetailed(resp.Content, a.maxMsgLen),
+			})
+			a.history = append(a.history, provider.Message{
+				Role:    "user",
+				Content: "Please provide a final summary of what has been accomplished so far. Do not call any more tools.",
+			})
+			finalResp, finalErr := a.provider.Chat(ctx, a.history)
+			if finalErr != nil {
+				return "", fmt.Errorf("exceeded maximum iterations (%d): tool call loop detected", a.maxIterations)
+			}
+			a.history = append(a.history, provider.Message{
+				Role:    "assistant",
+				Content: utils.TruncateDetailed(finalResp.Content, a.maxMsgLen),
+			})
+			a.Emit(bus.EventKindTurnEnd, nil)
+			a.Emit(bus.EventKindAgentEnd, nil)
+			if a.cortexManager != nil {
+				a.cortexManager.OnSessionEnd()
+			}
+			return redact.RedactIfEnabled(finalResp.Content, a.secretRedaction), nil
+		}
+
+		// Execute tools and add results to history
+		toolResults, execErr := a.executeToolsWithHooks(ctx, resp.ToolCalls)
+		if execErr != nil {
+			lastErr = execErr
+			a.Emit(bus.EventKindToolError, execErr.Error())
+			// Continue to add messages - toolResults may contain partial results
+		}
+
+		// Record tool calls for self-reflection analysis
+		if a.reflector != nil {
+			for _, tc := range resp.ToolCalls {
+				toolName := tc.GetToolName()
+				result, ok := toolResults[tc.ID]
+				success := ok && result.Err == nil
+				duration := time.Duration(0)
+				if ok {
+					duration = result.Execution
+				}
+				a.reflector.RecordToolCall(toolName, success, duration)
+			}
+		}
+
+		// Add assistant message with tool_calls
+		a.history = append(a.history, provider.Message{
+			Role:      "assistant",
+			Content:   llmResp.Content,
+			ToolCalls: resp.ToolCalls,
+		})
+
+		// Add tool results - ensure every tool_call has a corresponding tool message
+		for _, tc := range resp.ToolCalls {
+			tcID := tc.ID
+			if tcID == "" {
+				tcID = "call_unknown"
+			}
+
+			var toolErr error
+			var resultContent string
+			if result, ok := toolResults[tcID]; ok {
+				if result.Err != nil {
+					resultContent = fmt.Sprintf("Error: %v", result.Err)
+					toolErr = result.Err
+				} else {
+					resultContent = utils.TruncateDetailed(result.Content, a.maxMsgLen)
+				}
+			} else {
+				// No result found for this tool call
+				if execErr != nil {
+					resultContent = fmt.Sprintf("Error: %v", execErr)
+					toolErr = execErr
+				} else {
+					resultContent = "Error: No result returned for tool call"
+				}
+			}
+
+			a.history = append(a.history, provider.Message{
+				Role:       "tool",
+				Content:    resultContent,
+				ToolCallID: tcID,
+			})
+
+			// Smart recovery: provide guidance for failed tools
+			if a.smartRecovery != nil && toolErr != nil {
+				toolName := tc.GetToolName()
+				errInfo := a.smartRecovery.AnalyzeToolError(toolName, toolErr, nil)
+				if errInfo != nil {
+					a.smartRecovery.RecordFailure(toolName, errInfo)
+					recoveryPrompt := a.smartRecovery.GetRecoveryPrompt(errInfo)
+					if recoveryPrompt != "" {
+						a.history = append(a.history, provider.Message{
+							Role:    "user",
+							Content: recoveryPrompt,
+						})
+					}
+
+					// Record blocker for reflection — but only for non-transient
+					// failures. Transient failures (timeouts, rate limits, 5xx)
+					// reflect environment conditions, not a flawed approach, and
+					// must not be encoded as permanent lessons (Hermes #6051).
+					classified := a.errorClassifier.Classify(toolErr, 0, a.provider.Name(), "")
+					if a.reflector != nil && !classified.IsTransient() {
+						a.reflector.RecordBlocker(fmt.Sprintf("%s: %s", toolName, errInfo.RootCause))
+					}
+
+					// Repeated-failure escalation for tools: halt with a structured
+					// diagnostic instead of looping on the same failing tool call.
+					if a.failureDetector != nil {
+						if esc := a.failureDetector.Record(classified, toolName, errInfo.ErrorMessage); esc != nil {
+							a.Emit(bus.EventKindToolError, esc.Error())
+							return "", esc
+						}
+					}
+
+					// Handle plan failure
+					if a.planExecutor != nil {
+						a.handlePlanFailure(ctx, errInfo.ErrorMessage)
+					}
+				}
+			} else if a.smartRecovery != nil && toolErr == nil {
+				a.smartRecovery.RecordSuccess(tc.GetToolName())
+				// A successful call resets this tool's failure streak so a later
+				// unrelated failure does not unfairly trigger escalation.
+				if a.failureDetector != nil {
+					a.failureDetector.ResetTool(tc.GetToolName())
+				}
+			}
+		}
+
+		// Update plan progress at end of iteration
+		a.updatePlanProgress(ctx)
+
+		// Truncate history to prevent overflow
+		a.truncateHistory()
+	}
+
+	// Try to get a summary from the LLM before giving up
+	a.history = append(a.history, provider.Message{
+		Role:    "user",
+		Content: "You have reached the maximum number of turns. Please provide a brief summary of what you accomplished and what remains incomplete. Do NOT call any more tools.",
+	})
+	if finalResp, finalErr := a.provider.Chat(ctx, a.history); finalErr == nil && finalResp.Content != "" {
+		a.history = append(a.history, provider.Message{
+			Role:    "assistant",
+			Content: utils.TruncateDetailed(finalResp.Content, a.maxMsgLen),
+		})
+		return redact.RedactIfEnabled(finalResp.Content, a.secretRedaction), nil
+	}
+	if lastErr != nil {
+		return "", lastErr
+	}
+	recentTools := []string{}
+	if len(a.toolCallHistory) > 0 {
+		recentCount := len(a.toolCallHistory)
+		start := 0
+		if recentCount > 5 {
+			start = recentCount - 5
+		}
+		recentTools = a.toolCallHistory[start:]
+	}
+	return "", fmt.Errorf("exceeded maximum turns (%d). Completed %d turns with %d tool calls. Recent tools: %v",
+		a.maxTurns, a.iterationCount, len(a.toolCallHistory), recentTools)
+}
+
+// StreamHandler is called for each streaming chunk
+type StreamHandler func(content string, done bool)
+
+// RunConversationStream runs a streaming conversation
+func (a *Agent) RunConversationStream(ctx context.Context, input string, handler StreamHandler) error {
+	return a.RunConversationStreamWithMedia(ctx, input, nil, handler)
+}
+
+// RunConversationStreamWithMedia runs a streaming conversation with multimodal input support.
+// If contentParts is provided, it takes priority over plain text input.
+func (a *Agent) RunConversationStreamWithMedia(ctx context.Context, input string, contentParts []types.ContentPart, handler StreamHandler) error {
+	// Emit agent start event
+	a.Emit(bus.EventKindAgentStart, nil)
+
+	// Cortex: inject memory context and adjust behavior
+	if a.cortexManager != nil {
+		a.cortexManager.OnUserMessage(input)
+
+		// Inject memory and user context into system prompt
+		if a.iterationCount == 0 {
+			if memCtx := a.cortexManager.GetPromptContext(); memCtx != "" {
+				a.AddSystemContext("[Memory Context]\n" + memCtx)
+			}
+			if userCtx := a.cortexManager.GetUserContext(); userCtx != "" {
+				a.AddSystemContext("[User Profile]\n" + userCtx)
+			}
+		}
+	}
+
+	// Skip sub-task delegation when contentParts are present (e.g., multimodal input with images)
+	if len(contentParts) == 0 {
+		// Auto sub-task delegation for complex tasks
+		if delegated, result, err := a.trySubTaskDelegation(ctx, input); delegated {
+			if err != nil {
+				handler(fmt.Sprintf("\nError delegating sub-tasks: %v\n", err), true)
+				return err
+			}
+			// Stream the delegation result
+			handler(fmt.Sprintf("\n[⚡ Task Auto-Delegated to Sub-Task Executor]\n"), false)
+			handler(result, false)
+			handler("\n\n[Synthesizing final response...]\n\n", false)
+
+			// Run synthesis via streaming
+			return a.RunConversationStream(ctx,
+				fmt.Sprintf(`I have completed the sub-tasks for the task. The sub-tasks execution results are:
+
+%s
+
+Please provide a comprehensive, well-structured final response based on these sub-task results.`, result),
+				handler)
+		}
+	}
+
+	// Build user message - use content parts if available, otherwise fall back to plain text
+	userMsg := provider.Message{
+		Role: "user",
+	}
+	if len(contentParts) > 0 {
+		userMsg.ContentParts = contentParts
+	} else {
+		userMsg.Content = utils.TruncateDetailed(input, a.maxMsgLen)
+	}
+	a.history = append(a.history, userMsg)
+
+	// Truncate history to prevent overflow
+	a.truncateHistory()
+
+	var lastErr error
+	for a.iterationCount = 0; a.iterationCount < a.maxTurns; a.iterationCount++ {
+		// Check if context was cancelled (user pressed /stop)
+		select {
+		case <-ctx.Done():
+			handler("\n\n[⏹ Stopped by user]\n", false)
+			handler("", true)
+			return ctx.Err()
+		default:
+		}
+
+		// Cortex: freeze snapshot at turn start
+		if a.cortexManager != nil {
+			a.cortexManager.OnTurnStart()
+		}
+
+		// Check steering limits
+		if a.iterationCount >= a.maxIterations {
+			return fmt.Errorf("exceeded maximum iterations (%d)", a.maxIterations)
+		}
+		if a.maxTokenBudget > 0 && a.tokenUsage >= a.maxTokenBudget {
+			return fmt.Errorf("exceeded token budget (%d)", a.maxTokenBudget)
+		}
+
+		// Emit turn start event
+		a.Emit(bus.EventKindTurnStart, map[string]interface{}{
+			"turn": a.iterationCount,
+		})
+
+		// Notify handler that a new turn is starting (for multi-turn conversations with tool calls)
+		if a.iterationCount > 0 {
+			handler("\n>>>TURN_START<<<\n", false)
+		}
+
+		// Build LLM request
+		req := &hooks.LLMHookRequest{
+			Provider: a.provider.Name(),
+			Model:    "",
+			Messages: a.history,
+			Tools:    a.tools,
+		}
+
+		// Call BeforeLLM hooks
+		req, decision, err := a.hooks.BeforeLLM(ctx, req)
+		if err != nil {
+			return fmt.Errorf("hook error: %w", err)
+		}
+		if decision.Action == hooks.HookActionStop {
+			return fmt.Errorf("hook stopped: %s", decision.Reason)
+		}
+		if decision.Action == hooks.HookActionReject {
+			return fmt.Errorf("hook rejected: %s", decision.Reason)
+		}
+
+		// Try streaming first
+		var fullContent string
+		var toolCalls []types.ToolCall
+		streamed := false
+
+		// Reasoning/thinking process state: wrap reasoning_content in <think> tags
+		// so the frontend ReasoningContent component can parse and display it.
+		// fullContent includes <think> tags to preserve the thinking in history.
+		var reasoningStarted, thinkClosed bool
+		var accumulatedReasoning strings.Builder
+
+		// buildStreamHandlerContent wraps reasoning content with <think> markers
+		// and transitions to normal content with </think> closing tag.
+		buildStreamHandlerContent := func(resp *provider.StreamResponse) string {
+			handlerContent := ""
+			if resp.ReasoningContent != "" {
+				accumulatedReasoning.WriteString(resp.ReasoningContent)
+				if !reasoningStarted {
+					handlerContent += "<think>"
+					reasoningStarted = true
+				}
+				handlerContent += resp.ReasoningContent
+			}
+			if resp.Content != "" {
+				if reasoningStarted && !thinkClosed {
+					handlerContent += "</think>\n"
+					thinkClosed = true
+				}
+				handlerContent += resp.Content
+			}
+			return handlerContent
+		}
+
+		// finalizeFullContent constructs fullContent with <think> tags from
+		// the Done chunk's accumulated reasoning and content.
+		finalizeFullContent := func(resp *provider.StreamResponse) {
+			reasoning := accumulatedReasoning.String()
+			if resp.Content != "" {
+				if reasoning != "" {
+					fullContent = "<think>" + reasoning + "</think>\n" + resp.Content
+				} else {
+					fullContent = resp.Content
+				}
+			} else if reasoning != "" {
+				// Some providers send empty Content at Done; prepend reasoning
+				// to the delta-accumulated fullContent.
+				fullContent = "<think>" + reasoning + "</think>\n" + fullContent
+			}
+		}
+
+		// Check if provider supports streaming
+		type streamer interface {
+			StreamWithTools(ctx context.Context, messages []provider.Message, tools []map[string]interface{}, handler provider.StreamHandler) error
+		}
+		type simpleStreamer interface {
+			Stream(ctx context.Context, messages []provider.Message, handler provider.StreamHandler) error
+		}
+
+		if st, ok := a.provider.(streamer); ok && len(a.tools) > 0 {
+			// Streaming with tools
+			err = st.StreamWithTools(ctx, req.Messages, req.Tools, func(resp *provider.StreamResponse) {
+				if resp.Error != nil {
+					lastErr = resp.Error
+					return
+				}
+				if resp.Done {
+					// Done chunk 携带的 Content 语义因 provider 而异：
+					// - stream.go/anthropic.go: 完整累积内容（覆盖正确）
+					// - perplexity/gemini/wenxin: 空字符串（覆盖会清空已累积内容）
+					// 仅在非空时覆盖，空时保留已累积的内容
+					finalizeFullContent(resp)
+					toolCalls = resp.ToolCalls
+					for i := range toolCalls {
+						if toolCalls[i].ID == "" {
+							toolCalls[i].ID = fmt.Sprintf("call_%d", time.Now().UnixNano()%100000000)
+						}
+						toolCalls[i].Normalize()
+					}
+					// Track token usage from final stream chunk
+					if resp.Usage != nil {
+						a.inputTokens += resp.Usage.PromptTokens
+						a.outputTokens += resp.Usage.CompletionTokens
+					}
+					// Close think tag if still open (for handler completeness)
+					handlerContent := ""
+					if reasoningStarted && !thinkClosed {
+						handlerContent = "</think>\n"
+						thinkClosed = true
+					}
+					handler(redact.RedactIfEnabled(handlerContent, a.secretRedaction), resp.Done)
+				} else {
+					fullContent += resp.Content
+					handlerContent := buildStreamHandlerContent(resp)
+					if handlerContent != "" {
+						handler(redact.RedactIfEnabled(handlerContent, a.secretRedaction), resp.Done)
+					}
+				}
+			})
+			if err == nil {
+				streamed = true
+				// 流式成功但内容为空且无工具调用，说明流异常（如网络中断导致提前结束）
+				// 标记为未流式成功，进入 fallback 非流式重试
+				if fullContent == "" && len(toolCalls) == 0 {
+					log.Warnf("[Agent:Stream] Stream succeeded but empty content, falling back to non-streaming")
+					streamed = false
+					lastErr = fmt.Errorf("stream returned empty content")
+				}
+				// Fallback: if streaming returned no tool calls but the content looks like
+				// the model should have called a tool, retry with non-streaming ChatWithTools
+				if streamed && len(toolCalls) == 0 && fullContent != "" {
+					log.Debugf("[WARN] Stream returned no tool calls, falling back to ChatWithTools")
+					type openAIlikeFallback interface {
+						ChatWithTools(ctx context.Context, messages []provider.Message, tools []map[string]interface{}) (*provider.ChatResponse, error)
+					}
+					if oa, ok := a.provider.(openAIlikeFallback); ok {
+						nonStreamResp, nsErr := oa.ChatWithTools(ctx, req.Messages, req.Tools)
+						if nsErr == nil && len(nonStreamResp.ToolCalls) > 0 {
+							log.Debugf("[WARN] ChatWithTools returned %d tool calls (stream parser bug)", len(nonStreamResp.ToolCalls))
+							toolCalls = nonStreamResp.ToolCalls
+							fullContent = nonStreamResp.Content
+							// Track usage from fallback response
+							a.trackUsage(nonStreamResp)
+						}
+					}
+				}
+			} else {
+				lastErr = err
+			}
+		} else if ss, ok := a.provider.(simpleStreamer); ok {
+			err = ss.Stream(ctx, req.Messages, func(resp *provider.StreamResponse) {
+				if resp.Error != nil {
+					lastErr = resp.Error
+					return
+				}
+				if resp.Done {
+					// Done chunk 的 Content 可能为空（perplexity/gemini/wenxin），
+					// 仅在非空时覆盖，避免清空已累积的内容
+					finalizeFullContent(resp)
+					// Track token usage from final stream chunk
+					if resp.Usage != nil {
+						a.inputTokens += resp.Usage.PromptTokens
+						a.outputTokens += resp.Usage.CompletionTokens
+					}
+					// Close think tag if still open
+					handlerContent := ""
+					if reasoningStarted && !thinkClosed {
+						handlerContent = "</think>\n"
+						thinkClosed = true
+					}
+					handler(redact.RedactIfEnabled(handlerContent, a.secretRedaction), resp.Done)
+				} else {
+					fullContent += resp.Content
+					handlerContent := buildStreamHandlerContent(resp)
+					if handlerContent != "" {
+						handler(redact.RedactIfEnabled(handlerContent, a.secretRedaction), resp.Done)
+					}
+				}
+			})
+			if err == nil {
+				streamed = true
+				// 流式成功但内容为空，进入 fallback 非流式重试
+				if fullContent == "" {
+					log.Warnf("[Agent:Stream] Simple stream succeeded but empty content, falling back")
+					streamed = false
+					lastErr = fmt.Errorf("stream returned empty content")
+				}
+			} else {
+				lastErr = err
+			}
+		}
+
+		// Fall back to non-streaming if streaming failed
+		if !streamed {
+			var resp *provider.ChatResponse
+			type openAIlike interface {
+				ChatWithTools(ctx context.Context, messages []provider.Message, tools []map[string]interface{}) (*provider.ChatResponse, error)
+			}
+			if oa, ok := a.provider.(openAIlike); ok && len(a.tools) > 0 {
+				log.Infof("[Agent:Stream] Fallback ChatWithTools: provider=%s, messages=%d, tools=%d",
+					a.provider.Name(), len(req.Messages), len(a.tools))
+				resp, err = oa.ChatWithTools(ctx, req.Messages, req.Tools)
+			} else {
+				resp, err = a.provider.Chat(ctx, req.Messages)
+			}
+
+			if err != nil {
+				lastErr = err
+				a.Emit(bus.EventKindError, err.Error())
+				handler("", true)
+				continue
+			}
+
+			// Track token usage from the response
+			a.trackUsage(resp)
+
+			fullContent = resp.Content
+			toolCalls = resp.ToolCalls
+			for i := range toolCalls {
+				if toolCalls[i].ID == "" {
+					toolCalls[i].ID = fmt.Sprintf("call_%d", time.Now().UnixNano()%100000000)
+				}
+				toolCalls[i].Normalize()
+			}
+			handler(redact.RedactIfEnabled(resp.Content, a.secretRedaction), true)
+		}
+
+		// Call AfterLLM hooks
+		llmResp := &hooks.LLMHookResponse{
+			Content:   fullContent,
+			ToolCalls: toolCalls,
+		}
+		llmResp, decision, err = a.hooks.AfterLLM(ctx, llmResp)
+		if err != nil {
+			return fmt.Errorf("hook error: %w", err)
+		}
+
+		// Emit LLM response event
+		a.Emit(bus.EventKindLLMResponse, map[string]interface{}{
+			"content": llmResp.Content,
+		})
+
+		// No tool calls - return the response
+		if len(toolCalls) == 0 {
+			content := utils.TruncateDetailed(llmResp.Content, a.maxMsgLen)
+			a.history = append(a.history, provider.Message{
+				Role:    "assistant",
+				Content: content,
+			})
+			a.Emit(bus.EventKindTurnEnd, nil)
+			a.Emit(bus.EventKindAgentEnd, nil)
+
+			// Cortex: refresh snapshot at session end
+			if a.cortexManager != nil {
+				a.cortexManager.OnSessionEnd()
+			}
+
+			return nil
+		}
+
+		// Store tool calls for history
+		tcs := make([]types.ToolCall, len(toolCalls))
+		for i, tc := range toolCalls {
+			name := tc.GetToolName()
+			tcs[i] = types.ToolCall{
+				ID:       tc.ID,
+				Name:     name,
+				Type:     "function",
+				Function: tc.Function,
+			}
+		}
+
+		a.history = append(a.history, provider.Message{
+			Role:      "assistant",
+			Content:   utils.TruncateDetailed(fullContent, a.maxMsgLen),
+			ToolCalls: tcs,
+		})
+
+		// Execute tools with hooks
+		// First, notify the handler about each tool call starting
+		for _, tc := range toolCalls {
+			toolName := tc.GetToolName()
+			argsSummary := ""
+			if tc.Function.Arguments != "" {
+				// Truncate arguments for display
+				argsSummary = tc.Function.Arguments
+				if len(argsSummary) > 200 {
+					argsSummary = argsSummary[:200] + "..."
+				}
+			}
+			handler(fmt.Sprintf("\n>>>TOOL_START|%s|%s<<<\n", toolName, argsSummary), false)
+		}
+
+		results, err := a.executeToolsWithHooks(ctx, toolCalls)
+		if err != nil {
+			lastErr = err
+			a.Emit(bus.EventKindToolError, err.Error())
+			for _, tc := range toolCalls {
+				errContent := fmt.Sprintf("Error: %v", err)
+				a.history = append(a.history, provider.Message{
+					Role:       "tool",
+					Content:    utils.TruncateDetailed(errContent, a.maxMsgLen),
+					ToolCallID: tc.ID,
+				})
+				toolName := tc.GetToolName()
+				handler(fmt.Sprintf("\n>>>TOOL_RESULT_START|%s|false|0s<<<%s\n>>>TOOL_RESULT_END<<<\n", toolName, err), false)
+			}
+			continue
+		}
+
+		// Add results to history
+		for _, tc := range toolCalls {
+			result := results[tc.ID]
+			content := result.Content
+			if result.Err != nil {
+				content = fmt.Sprintf("Error: %v", result.Err)
+			}
+
+			a.history = append(a.history, provider.Message{
+				Role:       "tool",
+				Content:    utils.TruncateDetailed(content, a.maxMsgLen),
+				ToolCallID: tc.ID,
+			})
+
+			toolName := tc.GetToolName()
+			success := result.Err == nil
+			duration := result.Execution
+			// Format duration concisely
+			durStr := formatDuration(duration)
+			handler(fmt.Sprintf("\n>>>TOOL_RESULT_START|%s|%v|%s<<<\n%s\n>>>TOOL_RESULT_END<<<\n",
+				toolName, success, durStr, redact.RedactIfEnabled(content, a.secretRedaction)), false)
+
+			// Cortex: record tool call for review/pattern detection
+			if a.cortexManager != nil {
+				a.cortexManager.Trigger.OnToolCall(toolName, nil)
+			}
+		}
+
+		// Check context after tool execution
+		a.truncateHistory()
+		a.Emit(bus.EventKindTurnEnd, nil)
+
+		// Cortex: analyze tool sequence for skill evolution
+		if a.cortexManager != nil {
+			a.cortexManager.OnTurnEnd()
+		}
+	}
+
+	a.Emit(bus.EventKindAgentEnd, nil)
+
+	// Cortex: refresh snapshot at session end
+	if a.cortexManager != nil {
+		a.cortexManager.OnSessionEnd()
+	}
+
+	if lastErr != nil {
+		return lastErr
+	}
+	return fmt.Errorf("exceeded maximum turns (%d)", a.maxTurns)
+}
+
+// RunConversationStreamWithOutput runs streaming and returns output builder
+func (a *Agent) RunConversationStreamWithOutput(ctx context.Context, input string) (*strings.Builder, error) {
+	var output strings.Builder
+	err := a.RunConversationStream(ctx, input, func(content string, done bool) {
+		output.WriteString(content)
+	})
+	return &output, err
+}
+
+// executeToolsWithHooks executes tools with hook support
+func (a *Agent) executeToolsWithHooks(ctx context.Context, toolCalls []types.ToolCall) (map[string]ToolCallResult, error) {
+	// Inject the agent's session ID into the context so that hooks (e.g. ApprovalHook)
+	// can read the real session ID via tool.SessionIDFromContext. Without this, the
+	// approval hook falls back to "cli" and cannot match the SSE handler registered
+	// under the real session ID, causing approval cards to never appear in the chat.
+	a.mu.RLock()
+	sessionID := a.session
+	a.mu.RUnlock()
+	if sessionID != "" {
+		ctx = tool.WithSessionID(ctx, sessionID)
+	}
+
+	results := make(map[string]ToolCallResult)
+	var mu sync.Mutex
+
+	// Filter out empty tool calls (name is empty)
+	validToolCalls := make([]types.ToolCall, 0, len(toolCalls))
+	for _, tc := range toolCalls {
+		toolName := tc.GetToolName()
+		if toolName == "" {
+			// Skip empty tool call - this can happen when AI returns malformed response
+			log.Debugf("[TOOL] skipping empty tool call (ID: %s)", tc.ID)
+			// Add an error result for this empty tool call
+			results[tc.ID] = ToolCallResult{
+				ID:      tc.ID,
+				Name:    "",
+				Content: "Error: Empty tool call - no tool name provided",
+				Err:     fmt.Errorf("empty tool call: no tool name provided"),
+			}
+			continue
+		}
+		validToolCalls = append(validToolCalls, tc)
+	}
+
+	if len(validToolCalls) == 0 {
+		return results, nil
+	}
+
+	// First, ensure all tool calls have an ID (modify in place)
+	for i := range validToolCalls {
+		if validToolCalls[i].ID == "" {
+			validToolCalls[i].ID = fmt.Sprintf("call_%d", time.Now().UnixNano()%100000000)
+		}
+	}
+
+	groups := a.groupToolsForExecution(validToolCalls)
+
+	for _, group := range groups {
+		if group.sequential {
+			for _, tc := range group.tools {
+				select {
+				case <-ctx.Done():
+					return results, ctx.Err()
+				default:
+				}
+				result := a.executeSingleToolWithHooks(ctx, tc)
+				mu.Lock()
+				results[tc.ID] = result
+				mu.Unlock()
+			}
+		} else {
+			var wg sync.WaitGroup
+			errCh := make(chan error, len(group.tools))
+
+			for _, tc := range group.tools {
+				tc := tc
+				wg.Add(1)
+				go func() {
+					defer wg.Done()
+					result := a.executeSingleToolWithHooks(ctx, tc)
+					mu.Lock()
+					results[tc.ID] = result
+					if result.Err != nil {
+						errCh <- result.Err
+					}
+					mu.Unlock()
+				}()
+			}
+
+			wg.Wait()
+			close(errCh)
+
+			// Collect all errors but don't return early - all results must be processed
+			var execErrors []error
+			for err := range errCh {
+				if err != nil {
+					execErrors = append(execErrors, err)
+				}
+			}
+			if len(execErrors) > 0 {
+				// Return first error but still return all results
+				return results, execErrors[0]
+			}
+		}
+	}
+
+	return results, nil
+}
+
+// executeSingleToolWithHooks executes a single tool with hooks
+func (a *Agent) executeSingleToolWithHooks(ctx context.Context, tc types.ToolCall) ToolCallResult {
+	start := time.Now()
+
+	toolName := tc.GetToolName()
+
+	var toolArgs map[string]interface{}
+	if tc.Function.Arguments != "" {
+		if err := json.Unmarshal([]byte(tc.Function.Arguments), &toolArgs); err != nil {
+			toolArgs = map[string]interface{}{"input": tc.Function.Arguments}
+		}
+	} else if tc.Arguments != nil {
+		toolArgs = tc.Arguments
+	} else {
+		toolArgs = map[string]interface{}{}
+	}
+
+	a.Emit(bus.EventKindToolBefore, map[string]interface{}{
+		"tool": toolName,
+		"args": toolArgs,
+	})
+
+	callReq := &hooks.ToolCallHookRequest{
+		ToolName: toolName,
+		ToolArgs: toolArgs,
+	}
+	callReq, decision, err := a.hooks.BeforeTool(ctx, callReq)
+	if err != nil {
+		return ToolCallResult{
+			ID:      tc.ID,
+			Name:    toolName,
+			Content: fmt.Sprintf("Hook error: %v", err),
+			Err:     err,
+		}
+	}
+	if decision.Action == hooks.HookActionReject {
+		// 调用 AfterTool 以允许 hook 清理资源（例如审批 hook 记录拒绝结果、
+		// 释放会话级锁等）。传入一个合成的、表示被拒绝的 result。
+		rejectErr := fmt.Errorf("rejected: %s", decision.Reason)
+		rejectResp := &hooks.ToolResultHookResponse{
+			ToolName: toolName,
+			ToolArgs: toolArgs,
+			Result:   nil,
+			Error:    rejectErr,
+		}
+		a.hooks.AfterTool(ctx, rejectResp)
+		return ToolCallResult{
+			ID:      tc.ID,
+			Name:    toolName,
+			Content: fmt.Sprintf("Rejected by hook: %s", decision.Reason),
+			Err:     rejectErr,
+		}
+	}
+
+	result, err := a.registry.Execute(ctx, toolName, callReq.ToolArgs)
+	elapsed := time.Since(start)
+
+	if err != nil {
+		log.Debugf("[TOOL] %s error after %v: %v", toolName, elapsed, err)
+	} else {
+		log.Debugf("[TOOL] %s success after %v", toolName, elapsed)
+	}
+
+	content := ""
+	if err != nil {
+		content = fmt.Sprintf("Error: %v", err)
+	} else {
+		switch v := result.(type) {
+		case string:
+			content = v
+		case nil:
+			content = ""
+		default:
+			if jsonBytes, jsonErr := json.Marshal(result); jsonErr == nil {
+				content = string(jsonBytes)
+			} else {
+				content = fmt.Sprintf("%v", result)
+			}
+		}
+	}
+
+	resultResp := &hooks.ToolResultHookResponse{
+		ToolName:    toolName,
+		ToolArgs:    toolArgs,
+		Result:      result,
+		Error:       err,
+		ExecutionMs: elapsed.Milliseconds(),
+	}
+	resultResp, _, _ = a.hooks.AfterTool(ctx, resultResp)
+
+	a.Emit(bus.EventKindToolAfter, map[string]interface{}{
+		"tool":  toolName,
+		"error": err,
+		"ms":    elapsed.Milliseconds(),
+	})
+
+	return ToolCallResult{
+		ID:        tc.ID,
+		Name:      toolName,
+		Content:   content,
+		Err:       err,
+		Execution: elapsed,
+	}
+}
+
+// groupToolsForExecution groups tools by whether they can be executed in parallel
+func (a *Agent) groupToolsForExecution(toolCalls []types.ToolCall) []toolGroup {
+	var parallel []types.ToolCall
+	var sequential []types.ToolCall
+
+	for _, tc := range toolCalls {
+		toolName := tc.GetToolName()
+		if exclusiveTools[toolName] || sequentialTools[toolName] {
+			sequential = append(sequential, tc)
+		} else {
+			parallel = append(parallel, tc)
+		}
+	}
+
+	var groups []toolGroup
+	if len(parallel) > 0 {
+		groups = append(groups, toolGroup{tools: parallel, sequential: false})
+	}
+	if len(sequential) > 0 {
+		groups = append(groups, toolGroup{tools: sequential, sequential: true})
+	}
+	return groups
+}
+
+// Reset clears the conversation history
+func (a *Agent) Reset() {
+	a.history = a.history[:1] // Keep system prompt
+	a.tokenUsage = 0
+	a.inputTokens = 0
+	a.outputTokens = 0
+	a.cacheReadTokens = 0
+	a.toolCallHistory = nil
+	a.toolCallCount = make(map[string]int)
+	// Clear the repeated-failure memory so prior-task failures do not poison a
+	// new conversation's escalation decisions.
+	if a.failureDetector != nil {
+		a.failureDetector.Reset()
+	}
+	// 清理审批 hook 的会话级 skip 列表，避免上个会话跳过的命令
+	// 在新会话中继续被静默跳过。
+	if a.approvalHook != nil {
+		a.approvalHook.ClearAllSessionSkip()
+	}
+}
+
+// GetHistory returns the conversation history
+func (a *Agent) GetHistory() []provider.Message {
+	return a.history
+}
+
+// GetTokenStats returns the token usage statistics
+func (a *Agent) GetTokenStats() (inputTokens, outputTokens, cacheReadTokens int) {
+	return a.inputTokens, a.outputTokens, a.cacheReadTokens
+}
+
+// trackUsage accumulates token usage from an LLM response
+func (a *Agent) trackUsage(resp *provider.ChatResponse) {
+	if resp != nil && resp.Usage != nil {
+		a.inputTokens += resp.Usage.PromptTokens
+		a.outputTokens += resp.Usage.CompletionTokens
+	}
+}
+
+// TokenUsage represents token usage statistics for tracking
+type TokenUsage struct {
+	InputTokens     int `json:"input_tokens"`
+	OutputTokens    int `json:"output_tokens"`
+	CacheReadTokens int `json:"cache_read_tokens"`
+}
+
+// GetTokenUsage returns the usage statistics as a TokenUsage struct
+func (a *Agent) GetTokenUsage() TokenUsage {
+	return TokenUsage{
+		InputTokens:     a.inputTokens,
+		OutputTokens:    a.outputTokens,
+		CacheReadTokens: a.cacheReadTokens,
+	}
+}
+
+// SetHistory sets the conversation history
+func (a *Agent) SetHistory(history []provider.Message) {
+	a.history = history
+}
+
+// GetHistoryLength returns the current history length in characters
+func (a *Agent) GetHistoryLength() int {
+	total := 0
+	for _, m := range a.history {
+		total += len(m.Content)
+	}
+	return total
+}
+
+// truncateHistory truncates message history to prevent overflow
+func (a *Agent) truncateHistory() {
+	if a.maxTotalLen <= 0 {
+		return
+	}
+
+	totalLen := a.GetHistoryLength()
+
+	if a.compressionEnabled && totalLen > int(float64(a.maxTotalLen)*a.compressionRatio) {
+		a.compressHistory()
+		return
+	}
+
+	if totalLen < a.maxTotalLen {
+		return
+	}
+
+	systemIdx := -1
+	for i, m := range a.history {
+		if m.Role == "system" {
+			systemIdx = i
+			break
+		}
+	}
+
+	const maxSystemLen = 50000
+	if systemIdx >= 0 && len(a.history[systemIdx].Content) > maxSystemLen {
+		truncated := a.history[systemIdx].Content[:maxSystemLen]
+		lastNewline := strings.LastIndex(truncated, "\n")
+		if lastNewline > maxSystemLen/2 {
+			truncated = truncated[:lastNewline]
+		}
+		truncated += "\n\n[...system prompt truncated...]"
+		totalLen -= len(a.history[systemIdx].Content) - len(truncated)
+		a.history[systemIdx].Content = truncated
+		log.Warnf("[Agent] System prompt truncated from %d to %d chars (maxSystemLen=%d)",
+			len(a.history[systemIdx].Content), len(truncated), maxSystemLen)
+	}
+
+	if totalLen < a.maxTotalLen {
+		return
+	}
+
+	for totalLen > a.maxTotalLen && len(a.history) > 1 {
+		idx := 0
+		if systemIdx == 0 {
+			idx = 1
+		}
+
+		if a.history[idx].Role == "tool" {
+			found := false
+			for j := idx - 1; j >= 0; j-- {
+				if a.history[j].Role == "assistant" && len(a.history[j].ToolCalls) > 0 {
+					removeStart := j
+					removeEnd := j + 1
+					for removeEnd < len(a.history) && a.history[removeEnd].Role == "tool" {
+						totalLen -= len(a.history[removeEnd].Content)
+						removeEnd++
+					}
+					totalLen -= len(a.history[j].Content)
+					a.history = append(a.history[:removeStart], a.history[removeEnd:]...)
+					found = true
+					break
+				}
+			}
+			if found {
+				systemIdx = -1
+				for i, m := range a.history {
+					if m.Role == "system" {
+						systemIdx = i
+						break
+					}
+				}
+				continue
+			}
+		}
+
+		if a.history[idx].Role == "assistant" && len(a.history[idx].ToolCalls) > 0 {
+			removeEnd := idx + 1
+			for removeEnd < len(a.history) && a.history[removeEnd].Role == "tool" {
+				totalLen -= len(a.history[removeEnd].Content)
+				removeEnd++
+			}
+			totalLen -= len(a.history[idx].Content)
+			a.history = append(a.history[:idx], a.history[removeEnd:]...)
+		} else {
+			totalLen -= len(a.history[idx].Content)
+			a.history = append(a.history[:idx], a.history[idx+1:]...)
+		}
+
+		if systemIdx == idx {
+			systemIdx = -1
+			for i, m := range a.history {
+				if m.Role == "system" {
+					systemIdx = i
+					break
+				}
+			}
+		}
+	}
+}
+
+// compressHistory performs smart context compression
+func (a *Agent) compressHistory() {
+	var userMsgs []provider.Message
+	var assistantMsgs []provider.Message
+
+	for _, m := range a.history {
+		switch m.Role {
+		case "user":
+			userMsgs = append(userMsgs, m)
+		case "assistant":
+			assistantMsgs = append(assistantMsgs, m)
+		}
+	}
+
+	totalMsgs := len(userMsgs)
+	keepRecent := 4
+	keepFirst := 2
+
+	if totalMsgs <= keepRecent+keepFirst {
+		return
+	}
+
+	// Build a set of indices to keep (system + first N user msgs + last N user msgs + their assistant replies)
+	keepIndices := make(map[int]bool)
+
+	// Always keep system messages
+	for i, m := range a.history {
+		if m.Role == "system" {
+			keepIndices[i] = true
+		}
+	}
+
+	// Keep first N user messages and their adjacent assistant/tool messages
+	kept := 0
+	for i, m := range a.history {
+		if m.Role == "user" && kept < keepFirst {
+			keepIndices[i] = true
+			kept++
+			// Also keep the assistant reply and any tool messages that follow
+			for j := i + 1; j < len(a.history); j++ {
+				if a.history[j].Role == "assistant" || a.history[j].Role == "tool" {
+					keepIndices[j] = true
+				} else {
+					break
+				}
+			}
+		}
+	}
+
+	// Keep last N user messages and their adjacent assistant/tool messages
+	kept = 0
+	for i := len(a.history) - 1; i >= 0 && kept < keepRecent; i-- {
+		if a.history[i].Role == "user" {
+			keepIndices[i] = true
+			kept++
+			// Also keep the assistant reply and any tool messages that follow
+			for j := i + 1; j < len(a.history); j++ {
+				if a.history[j].Role == "assistant" || a.history[j].Role == "tool" {
+					keepIndices[j] = true
+				} else {
+					break
+				}
+			}
+		}
+	}
+
+	// Generate summary of removed messages
+	var removedMsgs []provider.Message
+	for i, m := range a.history {
+		if !keepIndices[i] && m.Role == "user" {
+			removedMsgs = append(removedMsgs, m)
+		}
+	}
+
+	var newHistory []provider.Message
+	for i, m := range a.history {
+		if keepIndices[i] {
+			newHistory = append(newHistory, m)
+		}
+	}
+
+	// Insert summary after system messages
+	if len(removedMsgs) > 0 {
+		summary := a.generateCompressionSummary(removedMsgs)
+		summaryMsg := provider.Message{
+			Role: "system",
+			Content: fmt.Sprintf("\n\n[Previous conversation summary (%d messages summarized)]\n%s",
+				len(removedMsgs), summary),
+		}
+		// Insert after the last system message
+		insertIdx := 0
+		for i, m := range newHistory {
+			if m.Role == "system" {
+				insertIdx = i + 1
+			}
+		}
+		newHistory = append(newHistory[:insertIdx], append([]provider.Message{summaryMsg}, newHistory[insertIdx:]...)...)
+	}
+
+	a.history = newHistory
+}
+
+// generateCompressionSummary generates a summary of old messages
+func (a *Agent) generateCompressionSummary(messages []provider.Message) string {
+	var summary strings.Builder
+	summary.WriteString("Summary of earlier conversation:\n")
+
+	userCount := 0
+	actionCount := 0
+
+	for _, m := range messages {
+		if m.Role == "user" {
+			userCount++
+			content := m.Content
+			if len(content) > 100 {
+				content = content[:100] + "..."
+			}
+			if userCount <= 3 {
+				summary.WriteString(fmt.Sprintf("- User: %s\n", content))
+			}
+		} else if m.Role == "tool" && !strings.Contains(m.Content, "Error:") {
+			actionCount++
+			if actionCount <= 3 {
+				if len(m.Content) > 50 {
+					summary.WriteString(fmt.Sprintf("- Tool result: %s...\n", m.Content[:50]))
+				} else {
+					summary.WriteString(fmt.Sprintf("- Tool result: %s\n", m.Content))
+				}
+			}
+		}
+	}
+
+	if userCount > 3 {
+		summary.WriteString(fmt.Sprintf("- ... and %d more exchanges\n", userCount-3))
+	}
+
+	return summary.String()
+}
+
+// EnableCompression enables/disables context compression
+func (a *Agent) EnableCompression(enabled bool) {
+	a.compressionEnabled = enabled
+}
+
+// SetCompressionRatio sets the threshold ratio for compression
+func (a *Agent) SetCompressionRatio(ratio float64) {
+	if ratio > 0.3 && ratio <= 1.0 {
+		a.compressionRatio = ratio
+	}
+}
+
+// SetMaxIterations sets the maximum iterations
+func (a *Agent) SetMaxIterations(max int) {
+	if max > 0 {
+		a.maxIterations = max
+	}
+}
+
+// AddSystemContext appends context to the system prompt message.
+// If no system message exists, creates one.
+func (a *Agent) AddSystemContext(ctx string) {
+	if len(a.history) == 0 || a.history[0].Role != "system" {
+		a.history = append([]provider.Message{{Role: "system", Content: ctx}}, a.history...)
+		return
+	}
+	a.history[0].Content += "\n\n" + ctx
+}
+
+// GetProvider returns the agent's provider for use by other components
+func (a *Agent) GetProvider() provider.Provider {
+	return a.provider
+}
+
+// GetApprovalHook returns the agent's approval hook for web API access.
+// Returns nil if the approval hook is not available.
+func (a *Agent) GetApprovalHook() *ApprovalHook {
+	return a.approvalHook
+}

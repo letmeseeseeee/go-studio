@@ -1,0 +1,28 @@
+{
+    "version": "0.1.0",
+    "description": "Self-hosted AI agent workspace built with Go",
+    "homepage": "https://github.com/letmeseeseeee/go-studio",
+    "license": "MIT",
+    "architecture": {
+        "64bit": {
+            "url": "https://github.com/letmeseeseeee/go-studio/releases/download/v$version/go-studio-windows-amd64.exe#/gostudio.exe"
+        },
+        "arm64": {
+            "url": "https://github.com/letmeseeseeee/go-studio/releases/download/v$version/go-studio-windows-arm64.exe#/gostudio.exe"
+        }
+    },
+    "bin": "gostudio.exe",
+    "checkver": {
+        "github": "https://github.com/letmeseeseeee/go-studio"
+    },
+    "autoupdate": {
+        "architecture": {
+            "64bit": {
+                "url": "https://github.com/letmeseeseeee/go-studio/releases/download/v$version/go-studio-windows-amd64.exe#/gostudio.exe"
+            },
+            "arm64": {
+                "url": "https://github.com/letmeseeseeee/go-studio/releases/download/v$version/go-studio-windows-arm64.exe#/gostudio.exe"
+            }
+        }
+    }
+}
