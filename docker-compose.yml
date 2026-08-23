@@ -1,0 +1,49 @@
+# ===========================================
+# go-studio Docker Compose
+# One-command deployment
+# ===========================================
+
+services:
+  # Main application
+  gostudio:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    container_name: go-studio
+    restart: unless-stopped
+    ports:
+      - "8642:8642"   # API
+      - "8643:8643"   # Webhook
+    environment:
+      - TZ=UTC
+    volumes:
+      - gostudio-config:/home/gostudio/.gostudio
+    networks:
+      - gostudio-network
+    healthcheck:
+      test: ["CMD", "wget", "--no-verbose", "--tries=1", "--spider", "http://localhost:8642/api/health"]
+      interval: 30s
+      timeout: 10s
+      retries: 3
+      start_period: 10s
+
+  # Optional: Redis for caching
+  redis:
+    image: redis:7-alpine
+    container_name: gostudio-redis
+    restart: unless-stopped
+    ports:
+      - "6379:6379"
+    volumes:
+      - redis-data:/data
+    networks:
+      - gostudio-network
+    command: redis-server --appendonly yes
+
+networks:
+  gostudio-network:
+    driver: bridge
+
+volumes:
+  gostudio-config:
+  redis-data:

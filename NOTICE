@@ -1,0 +1,16 @@
+Go Studio
+Copyright (c) 2026 Go Studio contributors
+
+This project is a renamed and modified derivative of:
+
+  go-magic
+  https://github.com/magicwubiao/go-magic
+  Upstream snapshot: e56ac3153e61634ae158924e11d3faa2d2f2b851
+  Copyright (c) 2026 magicwubiao
+
+The upstream project is licensed under the MIT License. Its original
+copyright and license text are retained in LICENSE.
+
+Go Studio changes include project branding, module and import paths,
+CLI and configuration names, web interface labels, container/build assets,
+and documentation. No endorsement by the upstream author is implied.
