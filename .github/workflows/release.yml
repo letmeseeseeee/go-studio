@@ -118,7 +118,7 @@ jobs:
           ./cmd/gostudio
 
       - name: Upload artifact
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: go-studio-${{ matrix.goos }}-${{ matrix.goarch }}
           path: go-studio-${{ matrix.goos }}-${{ matrix.goarch }}*
@@ -160,7 +160,7 @@ jobs:
           fpm -s dir -t deb -n go-studio -v "${VERSION#v}" -p go-studio_amd64.deb ./gostudio=/usr/bin/gostudio
 
       - name: Upload DEB artifact
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: go-studio-deb-package
           path: go-studio_amd64.deb
